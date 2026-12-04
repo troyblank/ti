@@ -11,22 +11,17 @@ import { sendError } from '../../middleware/errors.ts';
 import { removeDirectoryQuietly, writeJsonFile } from '../../utils/stagedFiles.ts';
 import { requestProject } from '../projects/requestProject.ts';
 import { INCOMING_DIR, projectDocumentsDirectory } from '../projects/storage.ts';
+import { extractPages, UnreadablePdfError } from './extraction.ts';
+import { listDocuments, METADATA_NAME, type DocumentMetadata } from './storage.ts';
 
 // The PDF spec allows the header anywhere in the first 1024 bytes.
 const PDF_HEADER_BYTES = 1024;
 const PDF_MARKER = Buffer.from('%PDF-');
 const MAX_FILENAME_LENGTH = 255;
 const STORED_PDF_NAME = 'original.pdf';
-const METADATA_NAME = 'metadata.json';
+const TEXT_NAME = 'text.json';
 // Uploads are assembled in incoming/ and renamed under the project once complete, so a crash
 // mid-upload never leaves a half-written document where later steps will look.
-
-export type DocumentMetadata = {
-	id: string;
-	filename: string;
-	size: number;
-	uploadedAt: string;
-};
 
 export type DocumentsConfig = Pick<Config, 'dataDir' | 'maxPdfBytes'>;
 
@@ -174,10 +169,16 @@ const storeDocument = async (
 	}
 
 	try {
+		// Page text is stored beside the PDF so later steps (OCR, chunking) never have to re-read it.
+		const { pages } = await extractPages(await fs.readFile(file.path));
+
+		await writeJsonFile(path.join(document.directory, TEXT_NAME), { pages });
+
 		const metadata: DocumentMetadata = {
 			id: document.id,
 			filename: displayFilename(file.originalname),
 			size: file.size,
+			pageCount: pages.length,
 			uploadedAt: new Date().toISOString(),
 		};
 
@@ -191,10 +192,18 @@ const storeDocument = async (
 	} catch (failure) {
 		await removeDirectoryQuietly(document.directory);
 
+		// Passed the %PDF- check but is not a readable PDF. Nothing is kept.
+		if (failure instanceof UnreadablePdfError) {
+			sendError(response, 422);
+
+			return;
+		}
+
 		throw failure;
 	}
 };
 
+// GET / — the project's documents, oldest first.
 // POST / — store one PDF under the project and return its metadata.
 // Mounted at /api/projects/:projectId/documents. The caller has already checked the project exists.
 // Bytes are kept as projects/<projectId>/documents/<id>/original.pdf, so a filename can never choose a path.
@@ -221,6 +230,10 @@ export const createDocumentsRouter = (
 		limits: { fileSize: maxPdfBytes, files: 1, fields: 0 },
 		storage: stagedPdfStorage(stage),
 	}).single('file');
+
+	router.get('/', async (_request, response) => {
+		response.status(200).json(await listDocuments(dataDir, requestProject(response).id));
+	});
 
 	router.post('/', (request, response, next) => {
 		upload(request, response, (uploadError?: unknown) => {

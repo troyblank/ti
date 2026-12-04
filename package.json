@@ -13,14 +13,15 @@
 		"dev": "node --watch ./src/serve.ts",
 		"ollama": "docker compose up -d ollama",
 		"lint": "eslint . && tsc",
-		"test": "jest --coverage",
-		"package": "mkdir -p dist && tar -czf dist/ti-deploy.tar.gz --exclude='*.test.ts' Dockerfile .dockerignore docker-compose.yml .env.example package.json yarn.lock src"
+		"test": "node --no-warnings=ExperimentalWarning --experimental-vm-modules ./node_modules/jest/bin/jest.js --coverage",
+		"package": "mkdir -p dist && tar -czf dist/ti-deploy.tar.gz --exclude='*.test.ts' --exclude='src/testing' Dockerfile .dockerignore docker-compose.yml .env.example package.json yarn.lock src"
 	},
 	"dependencies": {
 		"cors": "2.8.6",
 		"dotenv": "18.0.5",
 		"express": "5.2.1",
-		"multer": "2.4.0"
+		"multer": "2.4.0",
+		"unpdf": "2.2.3"
 	},
 	"devDependencies": {
 		"@eslint/js": "10.0.1",

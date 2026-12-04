@@ -156,6 +156,9 @@ When an architectural decision is made, document it here.
 * **Local uploads:** `yarn dev` writes into `./data` on the machine running the API. Ollama does not need to be running. Create a project, then upload with `curl -F "file=@/absolute/path/to/file.pdf" http://localhost:3000/api/projects/<project-id>/documents`. The PDF stays wherever it already lives; the path after `@` only has to be readable by that process. Do not put PDFs in the git repo.
 * **Projects:** A project is one subject (for example one board game). Its id is a lowercase UUID; the display name is metadata only and is never a path. `POST /api/projects` with `{ "name": "<text>" }` creates one and returns `201` and `{ id, name, createdAt }`. A missing, non-string, or blank name is `400`; a name over 255 characters (`MAX_PROJECT_NAME_LENGTH`) is `413`. Names are trimmed. Two projects may share a name. `GET /api/projects` returns every project as that same object, oldest first, breaking ties by id. `project.json` is written under `incoming/` and renamed into `data/projects/<id>/`, same as a document, so a crash never lists a half-written project. A project id in a URL that is not a lowercase UUID is `404`.
 * **Project documents:** Every document belongs to exactly one project. The PDF and `metadata.json` land in `data/projects/<projectId>/documents/<documentId>/`. The document metadata does not repeat the project id; the directory is the association. An unknown project is `404` and nothing is written. Uploads made before projects existed are left in `data/documents/` and are not migrated; upload them again into a project.
+* **Text extraction:** Text is read when a PDF is uploaded, in the same request, using [`unpdf`](https://github.com/unjs/unpdf) (pdf.js packaged for Node; pure JavaScript, so the Alpine image needs nothing extra). The result is `text.json` beside `original.pdf`: `{ "pages": [{ "page": 1, "text": "..." }, ...] }`. Pages are numbered from 1 as a PDF viewer shows them, so they can be cited as-is. A page with no text layer (a scan) is kept with `"text": ""` so numbering never shifts; the OCR step finds those pages by their empty text. `metadata.json` and the upload response gain `pageCount`. A file that has the `%PDF-` marker but cannot be read (damaged, truncated, password protected) is `422` and nothing is kept, so a stored document always has text. Documents uploaded before this step have no `text.json` and are not migrated; upload them again. Extraction runs inside the upload request and holds the PDF in memory, which is fine for rulebooks; move it to a background job only if large scans make uploads too slow.
+* **Test runner:** `unpdf` is ESM-only, so `yarn test` runs Jest in its native ESM mode (`--experimental-vm-modules`) and the Jest TypeScript settings use `moduleResolution: bundler`. Tests build their own small PDFs with `src/testing/buildPdf.ts`, which is left out of the deploy bundle.
+* **Reading back:** `GET /api/projects/:projectId` returns one project and `GET /api/projects/:projectId/documents` lists its PDFs as the same `metadata.json` objects the upload returns (`id`, `filename`, `size`, `pageCount`, `uploadedAt`; a document uploaded before text extraction existed has no `pageCount`), oldest upload first, breaking ties by id. The list never includes page text. Folders in `documents/` whose names are not generated ids (such as the NAS's `@eaDir`) are skipped; a document whose `metadata.json` is missing or invalid is a generic `500`, as for projects. An unknown or malformed project id is `404`. These exist so `ti-web` can show a project's name and what has been uploaded.
 * **Project chat:** Questions are asked inside a project, so there is no chat route outside one. The model still receives no document text. Binding the route to a project is the boundary this step puts in place. Grounding the answer in that project's documents arrives with RAG (step 13). Until then a project chat behaves like the earlier chat endpoint.
 
 ---
@@ -311,11 +314,13 @@ Requirements:
 
 ---
 
-### 8. PDF Text Extraction
+### 8. PDF Text Extraction ✅
 
 Extract text from uploaded PDFs.
 
 The system should preserve page boundaries so citations can eventually identify the page containing the relevant information.
+
+Done at upload time; see the Phase 3 Decisions for the stored shape.
 
 ---
 

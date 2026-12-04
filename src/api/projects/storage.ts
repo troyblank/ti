@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { isEnoent } from '../../utils/isEnoent.ts';
+import { isGeneratedId } from '../../utils/isGeneratedId.ts';
 import { isRecord } from '../../utils/isRecord.ts';
 import { removeDirectoryQuietly, writeJsonFile } from '../../utils/stagedFiles.ts';
 
@@ -9,10 +10,6 @@ export const PROJECTS_DIR = 'projects';
 export const INCOMING_DIR = 'incoming';
 const DOCUMENTS_DIR = 'documents';
 const PROJECT_FILE = 'project.json';
-
-// Generated ids only (randomUUID is lowercase). A project id from the URL is rejected
-// unless it matches, so it can never be used to escape DATA_DIR.
-const PROJECT_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 export type Project = {
 	id: string;
@@ -22,14 +19,12 @@ export type Project = {
 
 export type WriteProject = (filePath: string, project: Project) => Promise<void>;
 
-const isProjectId = (value: string): boolean => PROJECT_ID_PATTERN.test(value);
-
 // Express types a path parameter as a string or a list of strings. Only a single UUID is a project id.
 // UUIDs are case-insensitive, so an uppercased id still names the stored, lowercase project.
 const validProjectId = (value: string | string[] | undefined): string | undefined => {
 	const lowercase = typeof value === 'string' ? value.toLowerCase() : '';
 
-	return isProjectId(lowercase) ? lowercase : undefined;
+	return isGeneratedId(lowercase) ? lowercase : undefined;
 };
 
 export const projectDirectory = (dataDir: string, projectId: string): string => path.join(dataDir, PROJECTS_DIR, projectId);
@@ -112,7 +107,7 @@ export const listProjects = async (dataDir: string): Promise<Project[]> => {
 	}
 
 	const projects = await Promise.all(
-		names.filter(isProjectId).map((name) => readStoredProject(path.join(dataDir, PROJECTS_DIR, name), name)),
+		names.filter(isGeneratedId).map((name) => readStoredProject(path.join(dataDir, PROJECTS_DIR, name), name)),
 	);
 
 	return projects.sort(

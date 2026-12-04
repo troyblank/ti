@@ -26,7 +26,7 @@ module.exports = {
 				tsconfig: {
 					target: 'ESNext',
 					module: 'ESNext',
-					moduleResolution: 'node',
+					moduleResolution: 'bundler',
 					allowImportingTsExtensions: true,
 					esModuleInterop: true,
 					// Jest runs the transformed output as CommonJS; these only matter for Node's native TS loader.
