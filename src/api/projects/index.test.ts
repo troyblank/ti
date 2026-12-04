@@ -216,10 +216,39 @@ describe('Projects API', () => {
 		expect(response.body.name).toBe(name);
 	});
 
-	it('Responds with a JSON 404 for project routes other than create, list, upload, and chat.', async () => {
+	it('Returns one project by its id.', async () => {
 		const created = await request(app).post('/api/projects').send({ name: 'Frosthaven' });
 
 		const response = await request(app).get(`/api/projects/${created.body.id}`);
+
+		expect(response.status).toBe(200);
+		expect(response.headers['content-type']).toMatch(/application\/json/);
+		expect(response.body).toEqual(created.body);
+	});
+
+	it('Finds a project by its id written in capital letters.', async () => {
+		const created = await request(app).post('/api/projects').send({ name: 'Frosthaven' });
+
+		const response = await request(app).get(`/api/projects/${String(created.body.id).toUpperCase()}`);
+
+		expect(response.status).toBe(200);
+		expect(response.body).toEqual(created.body);
+	});
+
+	it.each([
+		['the project does not exist', () => randomUUID()],
+		['the id is not a UUID', () => 'not-a-uuid'],
+	])('Responds with a JSON 404 when asking for one project and %s.', async (_label, id) => {
+		const response = await request(app).get(`/api/projects/${id()}`);
+
+		expect(response.status).toBe(404);
+		expect(response.body).toEqual({ error: 'Not Found' });
+	});
+
+	it('Responds with a JSON 404 for project routes other than create, list, read, upload, and chat.', async () => {
+		const created = await request(app).post('/api/projects').send({ name: 'Frosthaven' });
+
+		const response = await request(app).delete(`/api/projects/${created.body.id}`);
 
 		expect(response.status).toBe(404);
 		expect(response.body).toEqual({ error: 'Not Found' });

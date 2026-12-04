@@ -3,7 +3,7 @@ import { sendError } from '../../middleware/errors.ts';
 import { readNonBlankString } from '../../utils/readNonBlankString.ts';
 import { createChatRouter, type ChatConfig } from '../chat/index.ts';
 import { createDocumentsRouter, type DocumentsConfig } from '../documents/index.ts';
-import { setRequestProject } from './requestProject.ts';
+import { requestProject, setRequestProject } from './requestProject.ts';
 import { createProject, listProjects, readProject, type WriteProject } from './storage.ts';
 
 export type ProjectsConfig = ChatConfig & DocumentsConfig;
@@ -53,6 +53,10 @@ export const createProjectsRouter = (config: ProjectsConfig, writeProject?: Writ
 
 	router.get('/', async (_request, response) => {
 		response.status(200).json(await listProjects(dataDir));
+	});
+
+	router.get('/:projectId', requireProject(dataDir), (_request, response) => {
+		response.status(200).json(requestProject(response));
 	});
 
 	router.use('/:projectId/documents', requireProject(dataDir), createDocumentsRouter(config));

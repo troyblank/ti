@@ -43,7 +43,7 @@ The API will be available at `http://localhost:3000`.
 | yarn dev    | Runs the API and restarts on file changes. Ollama must already be running. |
 | yarn start  | Runs the API.                                            |
 | yarn lint   | Checks repo for any lint or tsc issues.                  |
-| yarn test   | Runs unit tests with coverage (100% threshold).          |
+| yarn test   | Runs unit tests with coverage (100% threshold). Uses Jest's ESM mode. |
 | yarn package | Builds `dist/ti-deploy.tar.gz` for deploying to the Synology. |
 
 GitHub Actions ([`.github/workflows/ci.yml`](./.github/workflows/ci.yml)) runs `yarn lint` and `yarn test` on every pull request and on pushes to `main`.
@@ -58,7 +58,9 @@ No build step is needed — Node 24 runs the TypeScript source directly via type
 | GET    | `/api/health` | Same as above, under the `/api` prefix.   |
 | POST   | `/api/projects` | Creates a project. Body `{ "name": "..." }`. Returns `201` and `{ id, name, createdAt }`. |
 | GET    | `/api/projects` | Lists projects, oldest first. |
-| POST   | `/api/projects/:projectId/documents` | Stores one PDF in that project. Multipart field `file`. Returns `201` and `{ id, filename, size, uploadedAt }`. |
+| GET    | `/api/projects/:projectId` | Returns that project as `{ id, name, createdAt }`. |
+| GET    | `/api/projects/:projectId/documents` | Lists that project's PDFs, oldest upload first, each as `{ id, filename, size, pageCount, uploadedAt }`. |
+| POST   | `/api/projects/:projectId/documents` | Stores one PDF in that project and extracts its text. Multipart field `file`. Returns `201` and `{ id, filename, size, pageCount, uploadedAt }`. |
 | POST   | `/api/projects/:projectId/chat` | Asks the local LLM inside that project. Body `{ "message": "..." }`, reply `{ "message": "<assistant text>" }`. |
 | *any*  | `/api/conversations` | Placeholder — returns `501`. Conversation history lands in Phase 8. |
 
@@ -79,6 +81,7 @@ Errors are always JSON of the form `{ "error": "<HTTP status text>" }`:
 * Unknown routes return `404`. A project id that is not a lowercase UUID, or a project that does not exist, is also `404`.
 * A project `name` or chat `message` that is missing, not text, or blank returns `400`. A name over 255 characters, or a message over 4,000 characters, returns `413`.
 * Project chat returns `504` if the model hasn't answered within `OLLAMA_TIMEOUT_MS`. If the client disconnects first, the Ollama request is cancelled.
+* A project upload returns `422` when the file has a PDF header but cannot be read (damaged, truncated, or password protected). It is not kept.
 * A project upload returns `400` when the `file` field is missing, more than one file is sent, or any other form field is included; `413` when the PDF exceeds `MAX_PDF_BYTES`; and `415` when the file is not a PDF (checked from the first 1024 bytes, before the rest is written). A rejected or cancelled upload is not kept.
 * Client errors raised by middleware (e.g. malformed JSON → `400`, oversized body → `413`) keep their status.
 * Anything else, including a failure to reach Ollama, is logged and returned as a generic `500`.
@@ -101,7 +104,9 @@ curl http://localhost:3000/api/projects \
 }
 ```
 
-Uploading stores a PDF in that project. It does not read it, and chat does not use it yet. Text extraction is the next roadmap step; answers grounded in the project's documents come later, with RAG.
+Uploading stores a PDF in that project and reads its text, page by page. Chat does not use the text yet; answers grounded in the project's documents come later, with RAG.
+
+The [`ti-web`](https://github.com/troyblank/ti-web) app does all of this from a browser: create a project, open it, upload PDFs, and see what is stored. The `curl` commands below do the same thing without it.
 
 Leave the PDFs wherever they already are — Downloads, Documents, a shared folder. Do not copy them into the git repository. An upload copies one file into `data/`, which is git-ignored.
 
@@ -121,11 +126,27 @@ curl -F "file=@/absolute/path/to/your.pdf" \
   "id": "2f1c0e4a-7b3d-4e1a-9c2b-6d8e4f0a1b23",
   "filename": "your.pdf",
   "size": 1234567,
+  "pageCount": 120,
   "uploadedAt": "2026-10-08T21:22:00.000Z"
 }
 ```
 
-The stored files are `data/projects/<project-id>/documents/<id>/original.pdf` and `metadata.json` beside it. The original filename is saved in the metadata and is not used as a path. Uploading the same PDF again creates a new id; nothing is overwritten. PDFs uploaded before projects existed are still in `data/documents/` and are not moved; upload them again into a project.
+The stored files are `data/projects/<project-id>/documents/<id>/original.pdf`, `metadata.json`, and `text.json` beside it. The original filename is saved in the metadata and is not used as a path. Uploading the same PDF again creates a new id; nothing is overwritten. PDFs uploaded before projects existed are still in `data/documents/` and are not moved; upload them again into a project.
+
+### Extracted text
+
+`text.json` holds the text of every page, numbered from 1 like a PDF viewer, so a page can be cited as-is:
+
+```json
+{
+  "pages": [
+    { "page": 1, "text": "Setup: place the board." },
+    { "page": 2, "text": "" }
+  ]
+}
+```
+
+A page with no text (a scanned or image-only page) is kept with empty text so later page numbers still match the PDF. OCR for those pages is a later roadmap step. To check an upload read well, open the file: `data/projects/<project-id>/documents/<id>/text.json`. Extraction happens during the upload, so a large PDF takes a little longer to respond. PDFs uploaded before text extraction existed have no `text.json`, and the document list shows them without a `pageCount`; upload them again to get text.
 
 An upload is written to `data/incoming/<id>/` first and moved under the project only once it is complete, so an interrupted upload never looks like a stored document. Creating a project is staged the same way. The API clears `data/incoming/` when it starts.
 
@@ -237,11 +258,12 @@ src/
   api/
     index.ts        # /api router — mounts feature routers
     health/         # GET /api/health
-    projects/       # create and list projects; mounts a project's documents and chat
-    documents/      # stores an uploaded PDF inside a project
+    projects/       # create, list and read projects; mounts a project's documents and chat
+    documents/      # stores an uploaded PDF inside a project, extracts its page text, and lists a project's PDFs
     chat/           # asks the local LLM inside a project
     conversations/  # placeholder (501)
   utils/            # small shared helpers (e.g. isRecord)
+  testing/          # test-only helpers (builds small PDFs); not deployed
 ```
 
 To add a feature, create `src/api/<feature>/index.ts` exporting a `Router`, then mount it in `src/api/index.ts`.

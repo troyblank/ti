@@ -10,10 +10,12 @@ import express from 'express';
 import request from 'supertest';
 import { createApp } from '../../app.ts';
 import { errorHandler } from '../../middleware/errors.ts';
+import { buildPdf } from '../../testing/buildPdf.ts';
 import { isEnoent } from '../../utils/isEnoent.ts';
 import { createDocumentsRouter, displayFilename } from './index.ts';
 
-const PDF = Buffer.from('%PDF-1.4\n% tiny test file\n');
+const PDF = buildPdf(['Free movement costs one action.']);
+const STORED_FILES = ['metadata.json', 'original.pdf', 'text.json'];
 
 const configFor = (dataDir: string, maxPdfBytes = 1024 * 1024) => ({
 	corsOrigins: ['http://localhost:5173'],
@@ -24,7 +26,11 @@ const configFor = (dataDir: string, maxPdfBytes = 1024 * 1024) => ({
 	maxPdfBytes,
 });
 
-const pdfWithMarkerAt = (offset: number): Buffer => {
+// A readable PDF whose %PDF- marker starts `offset` bytes into the file.
+const pdfWithMarkerAt = (offset: number): Buffer => Buffer.concat([Buffer.alloc(offset, 0x20), PDF]);
+
+// Only has the marker, so the upload check passes but there is nothing to read.
+const markerOnlyAt = (offset: number): Buffer => {
 	const bytes = Buffer.alloc(offset + '%PDF-'.length, 0x20);
 
 	bytes.set(Buffer.from('%PDF-'), offset);
@@ -82,6 +88,204 @@ describe('displayFilename', () => {
 	});
 });
 
+describe('GET /api/projects/:projectId/documents', () => {
+	let dataDir: string;
+	let app: ReturnType<typeof createApp>;
+	let projectId: string;
+
+	const documentsUrl = () => `/api/projects/${projectId}/documents`;
+	const documentsFolder = () => path.join(dataDir, 'projects', projectId, 'documents');
+
+	// Writes a stored document directly, so a test controls its metadata exactly.
+	const storeDocument = async (metadata: Record<string, unknown>, id = String(metadata.id)) => {
+		const directory = path.join(documentsFolder(), id);
+
+		await fs.mkdir(directory, { recursive: true });
+		await fs.writeFile(path.join(directory, 'metadata.json'), JSON.stringify(metadata));
+	};
+
+	const metadataFor = (id: string, uploadedAt: string, filename = 'rules.pdf') => ({
+		id,
+		filename,
+		size: 1234,
+		pageCount: 12,
+		uploadedAt,
+	});
+
+	beforeEach(async () => {
+		dataDir = await fs.mkdtemp(path.join(tmpdir(), 'ti-documents-list-'));
+		app = createApp(configFor(dataDir));
+
+		const created = await request(app).post('/api/projects').send({ name: 'Frosthaven' });
+
+		projectId = created.body.id;
+	});
+
+	afterEach(async () => {
+		jest.restoreAllMocks();
+		await fs.rm(dataDir, { recursive: true, force: true });
+	});
+
+	it('Returns an empty list for a project with no documents.', async () => {
+		const response = await request(app).get(documentsUrl());
+
+		expect(response.status).toBe(200);
+		expect(response.headers['content-type']).toMatch(/application\/json/);
+		expect(response.body).toEqual([]);
+	});
+
+	it('Lists an uploaded PDF with the same details the upload returned.', async () => {
+		const uploaded = await request(app).post(documentsUrl()).attach('file', PDF, 'rules.pdf');
+
+		const response = await request(app).get(documentsUrl());
+
+		expect(response.status).toBe(200);
+		expect(response.body).toEqual([uploaded.body]);
+	});
+
+	it('Lists documents oldest first.', async () => {
+		const first = randomUUID();
+		const second = randomUUID();
+		const third = randomUUID();
+
+		await storeDocument(metadataFor(second, '2026-12-02T10:00:00.000Z', 'faq.pdf'));
+		await storeDocument(metadataFor(third, '2026-12-03T10:00:00.000Z', 'errata.pdf'));
+		await storeDocument(metadataFor(first, '2026-12-01T10:00:00.000Z', 'rules.pdf'));
+
+		const response = await request(app).get(documentsUrl());
+
+		expect(response.body.map((document: { id: string }) => document.id)).toEqual([first, second, third]);
+	});
+
+	it('Keeps documents uploaded at the same moment in a steady order.', async () => {
+		const ids = [randomUUID(), randomUUID(), randomUUID()].sort();
+
+		await storeDocument(metadataFor(ids[2], '2026-12-01T10:00:00.000Z'));
+		await storeDocument(metadataFor(ids[0], '2026-12-01T10:00:00.000Z'));
+		await storeDocument(metadataFor(ids[1], '2026-12-01T10:00:00.000Z'));
+
+		const response = await request(app).get(documentsUrl());
+
+		expect(response.body.map((document: { id: string }) => document.id)).toEqual(ids);
+	});
+
+	it('Lists only the documents of the project asked for.', async () => {
+		const other = await request(app).post('/api/projects').send({ name: 'Gloomhaven' });
+
+		await request(app).post(documentsUrl()).attach('file', PDF, 'mine.pdf');
+		await request(app).post(`/api/projects/${other.body.id}/documents`).attach('file', PDF, 'theirs.pdf');
+
+		const response = await request(app).get(documentsUrl());
+
+		expect(response.body.map((document: { filename: string }) => document.filename)).toEqual(['mine.pdf']);
+	});
+
+	it('Does not list the text or the PDF itself, only the document details.', async () => {
+		await request(app).post(documentsUrl()).attach('file', PDF, 'rules.pdf');
+
+		const response = await request(app).get(documentsUrl());
+
+		expect(Object.keys(response.body[0]).sort()).toEqual(['filename', 'id', 'pageCount', 'size', 'uploadedAt']);
+	});
+
+	it('Skips folders that are not documents, such as the ones a NAS adds.', async () => {
+		const id = randomUUID();
+
+		await storeDocument(metadataFor(id, '2026-12-01T10:00:00.000Z'));
+		await fs.mkdir(path.join(documentsFolder(), '@eaDir'));
+		await fs.writeFile(path.join(documentsFolder(), '.DS_Store'), 'junk');
+
+		const response = await request(app).get(documentsUrl());
+
+		expect(response.status).toBe(200);
+		expect(response.body.map((document: { id: string }) => document.id)).toEqual([id]);
+	});
+
+	it('Lists a document stored before text extraction, without a page count, beside newer ones.', async () => {
+		const oldId = randomUUID();
+		const newId = randomUUID();
+
+		await storeDocument({ id: oldId, filename: 'old.pdf', size: 99, uploadedAt: '2026-11-01T10:00:00.000Z' });
+		await storeDocument(metadataFor(newId, '2026-12-01T10:00:00.000Z'));
+
+		const response = await request(app).get(documentsUrl());
+
+		expect(response.status).toBe(200);
+		expect(response.body).toEqual([
+			{ id: oldId, filename: 'old.pdf', size: 99, uploadedAt: '2026-11-01T10:00:00.000Z' },
+			metadataFor(newId, '2026-12-01T10:00:00.000Z'),
+		]);
+	});
+
+	it('Responds with a generic JSON 500 when a document\'s details are damaged.', async () => {
+		const consoleError = jest.spyOn(console, 'error').mockImplementation(() => {});
+		const id = randomUUID();
+
+		await storeDocument({ id, filename: 'rules.pdf' });
+
+		const response = await request(app).get(documentsUrl());
+
+		expect(response.status).toBe(500);
+		expect(response.body).toEqual({ error: 'Internal Server Error' });
+		expect(consoleError.mock.calls[0]?.[0]).toEqual(new Error(`Invalid document metadata in "${id}".`));
+	});
+
+	it.each([
+		['the details name a different document', (id: string) => ({ ...metadataFor(id, '2026-12-01T10:00:00.000Z'), id: randomUUID() })],
+		['the filename is not text', (id: string) => ({ ...metadataFor(id, '2026-12-01T10:00:00.000Z'), filename: 5 })],
+		['the size is not a number', (id: string) => ({ ...metadataFor(id, '2026-12-01T10:00:00.000Z'), size: '5' })],
+		['the page count is not a number', (id: string) => ({ ...metadataFor(id, '2026-12-01T10:00:00.000Z'), pageCount: '12' })],
+		['the upload time is missing', (id: string) => ({ ...metadataFor(id, '2026-12-01T10:00:00.000Z'), uploadedAt: undefined })],
+	])('Responds with a generic JSON 500 when %s.', async (_label, damaged) => {
+		jest.spyOn(console, 'error').mockImplementation(() => {});
+		const id = randomUUID();
+
+		await storeDocument(damaged(id), id);
+
+		const response = await request(app).get(documentsUrl());
+
+		expect(response.status).toBe(500);
+		expect(response.body).toEqual({ error: 'Internal Server Error' });
+	});
+
+	it('Responds with a generic JSON 500 when a document has no details file.', async () => {
+		const consoleError = jest.spyOn(console, 'error').mockImplementation(() => {});
+
+		await fs.mkdir(path.join(documentsFolder(), randomUUID()), { recursive: true });
+
+		const response = await request(app).get(documentsUrl());
+
+		expect(response.status).toBe(500);
+		expect(consoleError.mock.calls[0]?.[0]).toMatchObject({ code: 'ENOENT' });
+	});
+
+	it('Responds with a generic JSON 500 when the documents folder cannot be read.', async () => {
+		const consoleError = jest.spyOn(console, 'error').mockImplementation(() => {});
+
+		await fs.mkdir(path.dirname(documentsFolder()), { recursive: true });
+		await fs.writeFile(documentsFolder(), 'not a directory');
+
+		const response = await request(app).get(documentsUrl());
+
+		expect(response.status).toBe(500);
+		expect(consoleError.mock.calls[0]?.[0]).toMatchObject({ code: 'ENOTDIR' });
+	});
+
+	it('Responds with a JSON 404 when the project does not exist.', async () => {
+		const response = await request(app).get(`/api/projects/${randomUUID()}/documents`);
+
+		expect(response.status).toBe(404);
+		expect(response.body).toEqual({ error: 'Not Found' });
+	});
+
+	it('Responds with a JSON 404 when the project id is not a UUID.', async () => {
+		const response = await request(app).get('/api/projects/not-a-uuid/documents');
+
+		expect(response.status).toBe(404);
+		expect(response.body).toEqual({ error: 'Not Found' });
+	});
+});
+
 describe('POST /api/projects/:projectId/documents', () => {
 	let dataDir: string;
 	let app: ReturnType<typeof createApp>;
@@ -105,7 +309,7 @@ describe('POST /api/projects/:projectId/documents', () => {
 		await fs.rm(dataDir, { recursive: true, force: true });
 	});
 
-	it('Stores an uploaded PDF and returns its id, name, size, and upload time.', async () => {
+	it('Stores an uploaded PDF and returns its id, name, size, page count, and upload time.', async () => {
 		const fetchMock = jest.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('should not be called'));
 
 		const response = await request(app).post(uploadUrl()).attach('file', PDF, 'rules.pdf');
@@ -116,6 +320,7 @@ describe('POST /api/projects/:projectId/documents', () => {
 			id: expect.stringMatching(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/),
 			filename: 'rules.pdf',
 			size: PDF.length,
+			pageCount: 1,
 			uploadedAt: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/),
 		});
 		expect(new Date(response.body.uploadedAt).toISOString()).toBe(response.body.uploadedAt);
@@ -127,9 +332,55 @@ describe('POST /api/projects/:projectId/documents', () => {
 
 		expect(Buffer.compare(stored, PDF)).toBe(0);
 		expect(metadata).toEqual(response.body);
-		expect((await fs.readdir(directory)).sort()).toEqual(['metadata.json', 'original.pdf']);
+		expect((await fs.readdir(directory)).sort()).toEqual(STORED_FILES);
 		expect(await listDocuments(dataDir, 'incoming')).toEqual([]);
 		expect(fetchMock).not.toHaveBeenCalled();
+	});
+
+	it('Saves the text of each page, numbered from 1, beside the PDF.', async () => {
+		const rulebook = buildPdf(['Setup: place the board.', 'Combat: roll two dice.']);
+
+		const response = await request(app).post(uploadUrl()).attach('file', rulebook, 'rules.pdf');
+
+		expect(response.status).toBe(201);
+		expect(response.body.pageCount).toBe(2);
+
+		const text = JSON.parse(await fs.readFile(path.join(storedDirectory(response.body.id), 'text.json'), 'utf8'));
+
+		expect(text).toEqual({
+			pages: [
+				{ page: 1, text: 'Setup: place the board.' },
+				{ page: 2, text: 'Combat: roll two dice.' },
+			],
+		});
+	});
+
+	it('Keeps a page that has no text so later page numbers still match the PDF.', async () => {
+		const scanned = buildPdf(['Cover text.', '', 'Index text.']);
+
+		const response = await request(app).post(uploadUrl()).attach('file', scanned, 'scanned.pdf');
+
+		expect(response.status).toBe(201);
+		expect(response.body.pageCount).toBe(3);
+
+		const text = JSON.parse(await fs.readFile(path.join(storedDirectory(response.body.id), 'text.json'), 'utf8'));
+
+		expect(text.pages).toEqual([
+			{ page: 1, text: 'Cover text.' },
+			{ page: 2, text: '' },
+			{ page: 3, text: 'Index text.' },
+		]);
+	});
+
+	it('Rejects a file that looks like a PDF but cannot be read and does not keep it.', async () => {
+		const damaged = Buffer.from('%PDF-1.4\nthis is not really a pdf');
+
+		const response = await request(app).post(uploadUrl()).attach('file', damaged, 'damaged.pdf');
+
+		expect(response.status).toBe(422);
+		expect(response.body).toEqual({ error: 'Unprocessable Entity' });
+		expect(await listDocuments(dataDir, path.join('projects', projectId, 'documents'))).toEqual([]);
+		expect(await listDocuments(dataDir, 'incoming')).toEqual([]);
 	});
 
 	it('Stores a PDF larger than the header check byte for byte.', async () => {
@@ -153,7 +404,7 @@ describe('POST /api/projects/:projectId/documents', () => {
 
 		const directory = storedDirectory(response.body.id);
 
-		expect((await fs.readdir(directory)).sort()).toEqual(['metadata.json', 'original.pdf']);
+		expect((await fs.readdir(directory)).sort()).toEqual(STORED_FILES);
 	});
 
 	it('Keeps a Windows-style directory out of the stored filename.', async () => {
@@ -210,7 +461,7 @@ describe('POST /api/projects/:projectId/documents', () => {
 
 	it('Accepts a PDF whose header appears later in the first 1024 bytes.', async () => {
 		const shifted = pdfWithMarkerAt(1019);
-		const tolerant = createApp(configFor(dataDir, 2048));
+		const tolerant = createApp(configFor(dataDir, 4096));
 
 		const response = await request(tolerant).post(uploadUrl()).attach('file', shifted, 'shifted.pdf');
 
@@ -219,7 +470,7 @@ describe('POST /api/projects/:projectId/documents', () => {
 	});
 
 	it('Rejects a file whose PDF header starts after the first 1024 bytes and does not keep it.', async () => {
-		const tooLate = pdfWithMarkerAt(1020);
+		const tooLate = markerOnlyAt(1020);
 		const tolerant = createApp(configFor(dataDir, 2048));
 
 		const response = await request(tolerant).post(uploadUrl()).attach('file', tooLate, 'late.pdf');
@@ -257,13 +508,12 @@ describe('POST /api/projects/:projectId/documents', () => {
 	});
 
 	it('Accepts a PDF that is exactly at the size limit.', async () => {
-		const exact = Buffer.from('%PDF-1.4');
-		const small = createApp(configFor(dataDir, exact.length));
+		const exact = createApp(configFor(dataDir, PDF.length));
 
-		const response = await request(small).post(uploadUrl()).attach('file', exact, 'rules.pdf');
+		const response = await request(exact).post(uploadUrl()).attach('file', PDF, 'rules.pdf');
 
 		expect(response.status).toBe(201);
-		expect(response.body.size).toBe(exact.length);
+		expect(response.body.size).toBe(PDF.length);
 	});
 
 	it('Responds with a generic JSON 500 when the upload cannot be written, and does not keep it.', async () => {
@@ -393,8 +643,8 @@ describe('POST /api/projects/:projectId/documents', () => {
 		},
 	);
 
-	it('Responds with a JSON 404 when a project upload is called with a method other than POST.', async () => {
-		const response = await request(app).get(uploadUrl());
+	it('Responds with a JSON 404 when a project\'s documents are called with a method other than GET or POST.', async () => {
+		const response = await request(app).put(uploadUrl());
 
 		expect(response.status).toBe(404);
 		expect(response.body).toEqual({ error: 'Not Found' });
