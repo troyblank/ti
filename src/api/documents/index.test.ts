@@ -19,7 +19,7 @@ import type { RecognizePages } from './ocr.ts';
 import { createDocumentsRouter, displayFilename } from './index.ts';
 
 const PDF = buildPdf(['Free movement costs one action.']);
-const STORED_FILES = ['metadata.json', 'original.pdf', 'text.json'];
+const STORED_FILES = ['chunks.json', 'metadata.json', 'original.pdf', 'text.json'];
 
 const configFor = (dataDir: string, maxPdfBytes = 1024 * 1024) => ({
 	corsOrigins: ['http://localhost:5173'],
@@ -359,6 +359,26 @@ describe('POST /api/projects/:projectId/documents', () => {
 		});
 	});
 
+	it('Stores the text as chunks that say which project, document, file and page they came from.', async () => {
+		const rulebook = buildPdf(['Setup: place the board in the middle of the table.', '', 'Combat: roll two dice.']);
+
+		const response = await request(app).post(uploadUrl()).attach('file', rulebook, 'rules.pdf');
+
+		expect(response.status).toBe(201);
+
+		const stored = JSON.parse(await fs.readFile(path.join(storedDirectory(response.body.id), 'chunks.json'), 'utf8'));
+		const base = { projectId, documentId: response.body.id, filename: 'rules.pdf' };
+
+		expect(stored).toEqual({
+			size: 1000,
+			overlap: 150,
+			chunks: [
+				{ ...base, id: `${response.body.id}:0`, page: 1, position: 0, text: 'Setup: place the board in the middle of the table.' },
+				{ ...base, id: `${response.body.id}:1`, page: 3, position: 1, text: 'Combat: roll two dice.' },
+			],
+		});
+	});
+
 	it('Keeps a page that has no text so later page numbers still match the PDF.', async () => {
 		const scanned = buildPdf(['The cover text of the rulebook.', '', 'The index text at the back.']);
 
@@ -556,7 +576,14 @@ describe('POST /api/projects/:projectId/documents', () => {
 		const writeMetadata = (): Promise<void> => Promise.reject(failure);
 		const uploadApp = express();
 
-		uploadApp.use('/api/projects/:projectId/documents', createDocumentsRouter(configFor(dataDir), writeMetadata));
+		uploadApp.use(
+			'/api/projects/:projectId/documents',
+			(request, response, next) => {
+				setRequestProject(response, { id: String(request.params.projectId), name: 'Frosthaven', createdAt: '2026-12-01T00:00:00.000Z' });
+				next();
+			},
+			createDocumentsRouter(configFor(dataDir), writeMetadata),
+		);
 		uploadApp.use(errorHandler);
 
 		const response = await request(uploadApp).post(uploadUrl()).attach('file', PDF, 'rules.pdf');
