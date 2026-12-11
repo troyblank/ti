@@ -15,6 +15,7 @@ services:
       # Containers reach each other by service name on the compose network.
       OLLAMA_URL: http://ollama:11434
       OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3.2:3b}
+      OLLAMA_EMBEDDING_MODEL: ${OLLAMA_EMBEDDING_MODEL:-nomic-embed-text}
       OLLAMA_TIMEOUT_MS: ${OLLAMA_TIMEOUT_MS:-240000}
       # The mount below is /app/data inside the container. Do not take DATA_DIR
       # from the host .env: that path is for `yarn dev`, not for this container.

@@ -12,6 +12,7 @@ const config = {
 	corsOrigins: [ORIGIN],
 	ollamaUrl: OLLAMA_URL,
 	ollamaModel: OLLAMA_MODEL,
+	ollamaEmbeddingModel: 'nomic-embed-text',
 	ollamaTimeoutMs: 60_000,
 	dataDir: path.join(tmpdir(), 'ti-app-test'),
 	maxPdfBytes: 1024,

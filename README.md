@@ -31,7 +31,8 @@ The API will be available at `http://localhost:3000`.
 | `OLLAMA_URL` | No | `http://localhost:11434` | Base URL of the Ollama server. Inside Docker Compose this is set to `http://ollama:11434`. |
 | `OLLAMA_PORT` | No | `11434` | Loopback port Docker Compose publishes Ollama on, so `yarn dev` on the host can reach it. Must match `OLLAMA_URL`. |
 | `OLLAMA_MODEL` | No | `llama3.2:3b` | Ollama model used to answer questions. Must be pulled first — see [Local LLM](#local-llm-ollama). |
-| `OLLAMA_TIMEOUT_MS` | No | `240000` | How long a project chat waits for the model before returning `504`. Keep it under `300000`. |
+| `OLLAMA_EMBEDDING_MODEL` | No | `nomic-embed-text` | Ollama model that turns document text into vectors. Must be pulled before uploading a PDF — see [Local LLM](#local-llm-ollama). Changing it means re-uploading documents. |
+| `OLLAMA_TIMEOUT_MS` | No | `240000` | How long a project chat waits for the model before returning `504`, and how long an upload waits for each batch of embeddings. Keep it under `300000`. |
 | `DATA_DIR` | No | `data` | Directory projects and uploaded PDFs are stored in. Relative paths are resolved from the working directory. Inside Docker Compose this is set to `/app/data` (the mounted `./data` volume); this default is for `yarn dev`. |
 | `MAX_PDF_BYTES` | No | `104857600` | Largest PDF an upload will accept, in bytes (100 MiB). |
 
@@ -106,13 +107,13 @@ curl http://localhost:3000/api/projects \
 }
 ```
 
-Uploading stores a PDF in that project and reads its text, page by page. Chat does not use the text yet; answers grounded in the project's documents come later, with RAG.
+Uploading stores a PDF in that project, reads its text page by page, and embeds it (see [Embeddings](#embeddings)). Chat does not use the text yet; answers grounded in the project's documents come later, with RAG.
 
 The [`ti-web`](https://github.com/troyblank/ti-web) app does all of this from a browser: create a project, open it, upload PDFs, and see what is stored. The `curl` commands below do the same thing without it.
 
 Leave the PDFs wherever they already are — Downloads, Documents, a shared folder. Do not copy them into the git repository. An upload copies one file into `data/`, which is git-ignored.
 
-`yarn dev` writes that copy on the machine running the API, under this repository's `data/` directory. The API prints that path when it starts. Ollama does not need to be running. Restart `yarn dev` if it was already running from before projects existed.
+`yarn dev` writes that copy on the machine running the API, under this repository's `data/` directory. The API prints that path when it starts. Ollama has to be running, with the embedding model pulled, because an upload embeds the document's text. Restart `yarn dev` if it was already running from before projects existed.
 
 The path after `@` is read by that process. In WSL, a PDF on the Windows side is under `/mnt/c/Users/...`, not a `C:\` path. `cd` to the folder and `pwd` prints the path curl wants.
 
@@ -193,13 +194,25 @@ Docker Compose stores uploads in the same `./data` folder, mounted at `/app/data
 
 A chunk is at most 1000 characters and never crosses a page, so `page` is always exact. Line breaks inside a paragraph are where the PDF wrapped its lines, so they are treated as spaces. A chunk ends at a paragraph break, sentence end or space, in that order of preference, and the last 150 characters are repeated at the start of the next chunk on the same page so a sentence cut at the edge is whole in one of them. `position` counts chunks from 0 across the whole document. `size` and `overlap` record the settings the chunks were made with, so documents split with older settings can be found if the defaults change. A page with no text makes no chunks. PDFs uploaded before chunking existed have no `chunks.json`; upload them again.
 
+### Embeddings
+
+`embeddings.json` holds one vector per chunk, made by a local Ollama model (`OLLAMA_EMBEDDING_MODEL`, default `nomic-embed-text`). The text never leaves the machine running Ollama. The file is compact JSON on one line, because the vectors are large and only read by the program:
+
+```json
+{"model":"nomic-embed-text","embeddings":[{"chunkId":"<document-id>:0","vector":[0.012,-0.034,0.051]}]}
+```
+
+(The real `vector` has 768 numbers for the default model.) Vectors are made during the upload, in batches of 32 chunks. `nomic-embed-text` is trained to expect a label in front of the text, so each chunk is embedded as `search_document: <text>`; a question must be embedded as `search_query: <question>` to be compared with them. Other models get the text unchanged. The model name is stored with the vectors because it decides both: vectors from different models cannot be compared, and the model says how the text was labeled. If you change `OLLAMA_EMBEDDING_MODEL`, upload the documents again.
+
+Right after the PDF's text is read, and before any OCR, the upload embeds one word as a check. A missing model or an Ollama that is not running therefore fails in a moment instead of after minutes of OCR on a large scan. Whenever embedding fails (Ollama cannot be reached or times out, the model was never pulled, or it returns something unexpected) the upload is `503`, the reason is logged, and nothing is kept, so a stored document always has vectors. Pull the model and upload again. A client that disconnects mid-upload stops the work. A PDF with no text has an empty `embeddings` list. PDFs uploaded before embeddings existed have no `embeddings.json`; upload them again. The vector database (the next roadmap step) is what will search them.
+
 ### Deleting a PDF
 
 ```sh
 curl -X DELETE http://localhost:3000/api/projects/<project-id>/documents/<document-id>
 ```
 
-This removes `data/projects/<project-id>/documents/<document-id>/` whole: the PDF, `metadata.json`, `text.json` and `chunks.json`. The folder is first moved into `data/incoming/` in one step and deleted from there, so a crash part-way never leaves a document in the list with files missing; anything left in `incoming/` is cleared at startup. Deleting cannot be undone. Once embeddings and the vector index exist, deleting a document must remove its vectors too.
+This removes `data/projects/<project-id>/documents/<document-id>/` whole: the PDF, `metadata.json`, `text.json`, `chunks.json` and `embeddings.json`. The folder is first moved into `data/incoming/` in one step and deleted from there, so a crash part-way never leaves a document in the list with files missing; anything left in `incoming/` is cleared at startup. Deleting cannot be undone. Once the vector index exists, deleting a document must remove its entries there too.
 
 ## Docker
 
@@ -240,7 +253,13 @@ yarn ollama
 docker compose exec ollama ollama pull llama3.2:3b
 ```
 
-Use the same name you set in `OLLAMA_MODEL`. `docker compose exec ollama ollama list` shows what is installed.
+Use the same name you set in `OLLAMA_MODEL`. Uploads also need the embedding model (about 270MB), so pull that too:
+
+```sh
+docker compose exec ollama ollama pull nomic-embed-text
+```
+
+Use the name you set in `OLLAMA_EMBEDDING_MODEL`. `docker compose exec ollama ollama list` shows what is installed.
 
 ### Verifying the model answers questions
 
@@ -276,10 +295,10 @@ Ollama runs CPU-only on the NAS, so the hardware matters. The Ollama image suppo
 
 1. On your machine, run `yarn lint && yarn test && yarn package`. This creates `dist/ti-deploy.tar.gz` containing only what Docker needs (`Dockerfile`, `docker-compose.yml`, `package.json`, `yarn.lock`, `src/` without tests, `.env.example`).
 2. In **File Station**, create `docker/ti` (i.e. `/volume1/docker/ti`), upload the bundle there, then right-click it → **Extract** → *Extract here*. Delete the `.tar.gz` afterwards.
-3. Create the `.env` file in that folder from `.env.example` (e.g. copy it on your machine, edit it, and upload it as `.env`). Set `CORS_ORIGIN` to the origin the browser loads `ti-web` from — e.g. `http://localhost:5173` when running `ti-web`'s dev server on your laptop, even though the API itself is on the NAS. Set `OLLAMA_MODEL` if you want something other than the default. Compose reads `PORT`, `CORS_ORIGIN`, `OLLAMA_PORT`, `OLLAMA_MODEL` and `OLLAMA_TIMEOUT_MS` from this file.
+3. Create the `.env` file in that folder from `.env.example` (e.g. copy it on your machine, edit it, and upload it as `.env`). Set `CORS_ORIGIN` to the origin the browser loads `ti-web` from — e.g. `http://localhost:5173` when running `ti-web`'s dev server on your laptop, even though the API itself is on the NAS. Set `OLLAMA_MODEL` or `OLLAMA_EMBEDDING_MODEL` if you want something other than the defaults. Compose reads `PORT`, `CORS_ORIGIN`, `OLLAMA_PORT`, `OLLAMA_MODEL`, `OLLAMA_EMBEDDING_MODEL` and `OLLAMA_TIMEOUT_MS` from this file.
 4. Create a `data` folder in that same directory. Projects and uploaded PDFs are written there (`data/projects/<project-id>/`). The `ti` container runs as the `node` user (uid 1000), so it must be able to write to that folder. Via SSH: `sudo chown 1000:1000 /volume1/docker/ti/data`; or in File Station → `data` → Properties → Permission, grant *Everyone* read/write. Ollama creates its own `ollama` folder next to it for its models.
 5. **Container Manager → Project → Create**: name `ti`, path `/volume1/docker/ti`, source *Use existing docker-compose.yml*. Finish — it pulls the Ollama image, builds the `ti` image and starts both containers.
-6. Download the model (the only step that needs Internet from the NAS). In **Container Manager → Container → `ollama` → Details → Terminal**, click *Create* to open a `bash` shell and run `ollama pull llama3.2:3b` (or whatever `OLLAMA_MODEL` is). Via SSH instead: `sudo docker exec ollama ollama pull llama3.2:3b`. The download is ~2GB and lands in `ollama/`.
+6. Download the model (the only step that needs Internet from the NAS). In **Container Manager → Container → `ollama` → Details → Terminal**, click *Create* to open a `bash` shell and run `ollama pull llama3.2:3b` (or whatever `OLLAMA_MODEL` is). Via SSH instead: `sudo docker exec ollama ollama pull llama3.2:3b`. The download is ~2GB and lands in `ollama/`. Pull the embedding model the same way (`ollama pull nomic-embed-text`, ~270MB); uploads fail until it is there.
 7. In the same terminal, verify the model answers: `ollama run llama3.2:3b "In one sentence, what is a NAS?"`. The first answer takes a while as the model loads.
 8. From your machine, check `curl http://<nas-ip>:3000/health` returns `{"status":"ok"}`. Container Manager should show both containers as *healthy*. If the request hangs, allow port 3000 from your LAN under Control Panel → Security → Firewall. Ollama's port 11434 is bound to the NAS's loopback only and must **not** be opened.
 

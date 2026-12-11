@@ -17,6 +17,7 @@ const configFor = (dataDir: string) => ({
 	corsOrigins: ['http://localhost:5173'],
 	ollamaUrl: 'http://ollama.test:11434',
 	ollamaModel: 'llama3.2:3b',
+	ollamaEmbeddingModel: 'nomic-embed-text',
 	ollamaTimeoutMs: 60_000,
 	dataDir,
 	maxPdfBytes: 1024,
