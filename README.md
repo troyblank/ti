@@ -146,7 +146,20 @@ The stored files are `data/projects/<project-id>/documents/<id>/original.pdf`, `
 }
 ```
 
-A page with no text (a scanned or image-only page) is kept with empty text so later page numbers still match the PDF. OCR for those pages is a later roadmap step. To check an upload read well, open the file: `data/projects/<project-id>/documents/<id>/text.json`. Extraction happens during the upload, so a large PDF takes a little longer to respond. PDFs uploaded before text extraction existed have no `text.json`, and the document list shows them without a `pageCount`; upload them again to get text.
+A page with no text layer (a scanned or image-only page) is read by OCR instead, described below. A page that has nothing to read even then is kept with empty text so later page numbers still match the PDF. To check an upload read well, open the file: `data/projects/<project-id>/documents/<id>/text.json`. Extraction happens during the upload, so a large PDF takes a little longer to respond. PDFs uploaded before text extraction existed have no `text.json`, and the document list shows them without a `pageCount`; upload them again to get text.
+
+### OCR for scanned pages
+
+Pages that already have a real amount of text are never OCR'd, so a normal PDF uploads exactly as fast as before. A page with almost none (under 20 letters and digits: a scan, or a picture with only a page number on it) is drawn to an image and read with [Tesseract](https://github.com/naptha/tesseract.js), and the words land in `text.json` like any other page's text. A scanned rulebook looks the same as a typed one to everything that reads `text.json` later.
+
+* English only, for now.
+* OCR runs on the machine, with no Internet. The language model ships in `node_modules`, so there is nothing to download or pull.
+* Full-page artwork with no words is left empty instead of being filled with gibberish: OCR output Tesseract is not confident about is dropped.
+* A very large page (a poster-size map) is read at a lower resolution so it cannot use all the memory.
+* It is slow on a NAS CPU: expect a few seconds per scanned page, and the upload request waits for it. A 200-page scan can take several minutes, so give `curl` (or whatever calls the API) a long timeout; a proxy or tunnel in front of the API may cut off a request that long. Uploads are read one at a time, so a second scan queues behind the first. If the client disconnects, OCR stops.
+* A single page that takes more than two minutes fails the upload.
+* Reading is only as good as the scan. Skewed, low-resolution, or handwritten pages can come out garbled or empty; open `text.json` after uploading a scan and look.
+* If OCR fails the upload is a `500` and nothing is stored. A PDF that cannot be read at all is still a `422`.
 
 An upload is written to `data/incoming/<id>/` first and moved under the project only once it is complete, so an interrupted upload never looks like a stored document. Creating a project is staged the same way. The API clears `data/incoming/` when it starts.
 
