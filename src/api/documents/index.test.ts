@@ -290,6 +290,130 @@ describe('GET /api/projects/:projectId/documents', () => {
 	});
 });
 
+describe('DELETE /api/projects/:projectId/documents/:documentId', () => {
+	let dataDir: string;
+	let app: ReturnType<typeof createApp>;
+	let projectId: string;
+
+	const documentsUrl = (id = projectId) => `/api/projects/${id}/documents`;
+	const upload = async (id = projectId) => {
+		const response = await request(app).post(documentsUrl(id)).attach('file', PDF, 'rules.pdf');
+
+		return String(response.body.id);
+	};
+	const listed = async (id = projectId) => (await request(app).get(documentsUrl(id))).body as { id: string }[];
+
+	beforeEach(async () => {
+		dataDir = await fs.mkdtemp(path.join(tmpdir(), 'ti-documents-delete-'));
+		app = createApp(configFor(dataDir));
+
+		const created = await request(app).post('/api/projects').send({ name: 'Frosthaven' });
+
+		projectId = created.body.id;
+	});
+
+	afterEach(async () => {
+		jest.restoreAllMocks();
+		await fs.rm(dataDir, { recursive: true, force: true });
+	});
+
+	it('Removes the document and every file stored with it, and responds 204 with no body.', async () => {
+		const id = await upload();
+		const directory = path.join(dataDir, 'projects', projectId, 'documents', id);
+
+		expect(await fs.readdir(directory)).not.toEqual([]);
+
+		const response = await request(app).delete(`${documentsUrl()}/${id}`);
+
+		expect(response.status).toBe(204);
+		expect(response.text).toBe('');
+		await expect(fs.stat(directory)).rejects.toMatchObject({ code: 'ENOENT' });
+		expect(await listed()).toEqual([]);
+	});
+
+	it('Leaves nothing behind in the incoming folder.', async () => {
+		const id = await upload();
+
+		await request(app).delete(`${documentsUrl()}/${id}`);
+
+		expect(await fs.readdir(path.join(dataDir, 'incoming'))).toEqual([]);
+	});
+
+	it('Keeps the project\'s other documents.', async () => {
+		const first = await upload();
+		const second = await upload();
+
+		await request(app).delete(`${documentsUrl()}/${first}`);
+
+		expect((await listed()).map(({ id }) => id)).toEqual([second]);
+	});
+
+	it('Responds 404 the second time the same document is deleted.', async () => {
+		const id = await upload();
+
+		await request(app).delete(`${documentsUrl()}/${id}`);
+
+		const response = await request(app).delete(`${documentsUrl()}/${id}`);
+
+		expect(response.status).toBe(404);
+		expect(response.body).toEqual({ error: 'Not Found' });
+	});
+
+	it('Responds 404 for a document id that does not exist.', async () => {
+		const response = await request(app).delete(`${documentsUrl()}/${randomUUID()}`);
+
+		expect(response.status).toBe(404);
+	});
+
+	it.each(['..', 'not-an-id', '%2e%2e%2f%2e%2e', 'project.json'])('Responds 404 and touches nothing for the id "%s".', async (id) => {
+		const kept = await upload();
+
+		const response = await request(app).delete(`${documentsUrl()}/${id}`);
+
+		expect(response.status).toBe(404);
+		expect((await listed()).map(({ id: listedId }) => listedId)).toEqual([kept]);
+	});
+
+	it('Accepts an uppercased document id, as it does for project ids.', async () => {
+		const id = await upload();
+
+		const response = await request(app).delete(`${documentsUrl()}/${id.toUpperCase()}`);
+
+		expect(response.status).toBe(204);
+		expect(await listed()).toEqual([]);
+	});
+
+	it('Cannot delete a document that belongs to another project.', async () => {
+		const id = await upload();
+		const other = (await request(app).post('/api/projects').send({ name: 'Gloomhaven' })).body.id as string;
+
+		const response = await request(app).delete(`${documentsUrl(other)}/${id}`);
+
+		expect(response.status).toBe(404);
+		expect((await listed()).map(({ id: listedId }) => listedId)).toEqual([id]);
+	});
+
+	it('Responds 404 when the project does not exist.', async () => {
+		const response = await request(app).delete(`${documentsUrl(randomUUID())}/${randomUUID()}`);
+
+		expect(response.status).toBe(404);
+	});
+
+	it('Responds with a generic JSON 500 when the document cannot be removed.', async () => {
+		const consoleError = jest.spyOn(console, 'error').mockImplementation(() => {});
+		const documents = path.join(dataDir, 'projects', projectId, 'documents');
+
+		// A file where the documents folder should be makes the move fail with something other than "not found".
+		await fs.writeFile(documents, 'not a directory');
+
+		const response = await request(app).delete(`${documentsUrl()}/${randomUUID()}`);
+
+		expect(response.status).toBe(500);
+		expect(response.body).toEqual({ error: 'Internal Server Error' });
+		expect(consoleError).toHaveBeenCalled();
+	});
+});
+
 describe('POST /api/projects/:projectId/documents', () => {
 	let dataDir: string;
 	let app: ReturnType<typeof createApp>;

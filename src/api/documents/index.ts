@@ -14,7 +14,7 @@ import { INCOMING_DIR, projectDocumentsDirectory } from '../projects/storage.ts'
 import { chunkDocument, DEFAULT_CHUNK_OVERLAP, DEFAULT_CHUNK_SIZE } from './chunking.ts';
 import { extractPages, UnreadablePdfError } from './extraction.ts';
 import { recognizePages, withOcr, type RecognizePages } from './ocr.ts';
-import { listDocuments, METADATA_NAME, type DocumentMetadata } from './storage.ts';
+import { deleteDocument, listDocuments, METADATA_NAME, type DocumentMetadata } from './storage.ts';
 
 // The PDF spec allows the header anywhere in the first 1024 bytes.
 const PDF_HEADER_BYTES = 1024;
@@ -235,6 +235,7 @@ const storeDocument = async (
 };
 
 // GET / — the project's documents, oldest first.
+// DELETE /:documentId — remove one document and all its stored files.
 // POST / — store one PDF under the project and return its metadata.
 // Mounted at /api/projects/:projectId/documents. The caller has already checked the project exists.
 // Bytes are kept as projects/<projectId>/documents/<id>/original.pdf, so a filename can never choose a path.
@@ -265,6 +266,18 @@ export const createDocumentsRouter = (
 
 	router.get('/', async (_request, response) => {
 		response.status(200).json(await listDocuments(dataDir, requestProject(response).id));
+	});
+
+	router.delete('/:documentId', async (request, response) => {
+		const deleted = await deleteDocument(dataDir, requestProject(response).id, request.params.documentId);
+
+		if (!deleted) {
+			sendError(response, 404);
+
+			return;
+		}
+
+		response.status(204).end();
 	});
 
 	router.post('/', (request, response, next) => {

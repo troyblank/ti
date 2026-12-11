@@ -60,6 +60,7 @@ No build step is needed — Node 24 runs the TypeScript source directly via type
 | GET    | `/api/projects` | Lists projects, oldest first. |
 | GET    | `/api/projects/:projectId` | Returns that project as `{ id, name, createdAt }`. |
 | GET    | `/api/projects/:projectId/documents` | Lists that project's PDFs, oldest upload first, each as `{ id, filename, size, pageCount, uploadedAt }`. |
+| DELETE | `/api/projects/:projectId/documents/:documentId` | Deletes that PDF and everything stored with it (text, chunks, metadata). Returns `204` with no body. |
 | POST   | `/api/projects/:projectId/documents` | Stores one PDF in that project and extracts its text. Multipart field `file`. Returns `201` and `{ id, filename, size, pageCount, uploadedAt }`. |
 | POST   | `/api/projects/:projectId/chat` | Asks the local LLM inside that project. Body `{ "message": "..." }`, reply `{ "message": "<assistant text>" }`. |
 | *any*  | `/api/conversations` | Placeholder — returns `501`. Conversation history lands in Phase 8. |
@@ -81,6 +82,7 @@ Errors are always JSON of the form `{ "error": "<HTTP status text>" }`:
 * Unknown routes return `404`. A project id that is not a lowercase UUID, or a project that does not exist, is also `404`.
 * A project `name` or chat `message` that is missing, not text, or blank returns `400`. A name over 255 characters, or a message over 4,000 characters, returns `413`.
 * Project chat returns `504` if the model hasn't answered within `OLLAMA_TIMEOUT_MS`. If the client disconnects first, the Ollama request is cancelled.
+* Deleting a document returns `404` when the project has no document with that id, including one that was already deleted. A document of another project is never found.
 * A project upload returns `422` when the file has a PDF header but cannot be read (damaged, truncated, or password protected). It is not kept.
 * A project upload returns `400` when the `file` field is missing, more than one file is sent, or any other form field is included; `413` when the PDF exceeds `MAX_PDF_BYTES`; and `415` when the file is not a PDF (checked from the first 1024 bytes, before the rest is written). A rejected or cancelled upload is not kept.
 * Client errors raised by middleware (e.g. malformed JSON → `400`, oversized body → `413`) keep their status.
@@ -190,6 +192,14 @@ Docker Compose stores uploads in the same `./data` folder, mounted at `/app/data
 ```
 
 A chunk is at most 1000 characters and never crosses a page, so `page` is always exact. Line breaks inside a paragraph are where the PDF wrapped its lines, so they are treated as spaces. A chunk ends at a paragraph break, sentence end or space, in that order of preference, and the last 150 characters are repeated at the start of the next chunk on the same page so a sentence cut at the edge is whole in one of them. `position` counts chunks from 0 across the whole document. `size` and `overlap` record the settings the chunks were made with, so documents split with older settings can be found if the defaults change. A page with no text makes no chunks. PDFs uploaded before chunking existed have no `chunks.json`; upload them again.
+
+### Deleting a PDF
+
+```sh
+curl -X DELETE http://localhost:3000/api/projects/<project-id>/documents/<document-id>
+```
+
+This removes `data/projects/<project-id>/documents/<document-id>/` whole: the PDF, `metadata.json`, `text.json` and `chunks.json`. The folder is first moved into `data/incoming/` in one step and deleted from there, so a crash part-way never leaves a document in the list with files missing; anything left in `incoming/` is cleared at startup. Deleting cannot be undone. Once embeddings and the vector index exist, deleting a document must remove its vectors too.
 
 ## Docker
 
