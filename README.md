@@ -167,6 +167,30 @@ The API checks that it can write to `DATA_DIR` when it starts, and exits with `C
 
 Docker Compose stores uploads in the same `./data` folder, mounted at `/app/data`. On the Synology that folder is the `data` directory next to the compose file, and the container's `node` user (uid 1000) has to be able to write to it (see [Deploying to the Synology](#deploying-to-the-synology)). Create `data/` yourself before the first `docker compose up`: if Docker creates it, it is owned by root and the `ti` container exits at startup with the `Cannot write to DATA_DIR` message.
 
+### Chunks
+
+`chunks.json` holds the same text cut into pieces for embedding and search. Each chunk carries where it came from, so an answer can cite it:
+
+```json
+{
+  "size": 1000,
+  "overlap": 150,
+  "chunks": [
+    {
+      "id": "<document-id>:0",
+      "projectId": "<project-id>",
+      "documentId": "<document-id>",
+      "filename": "rules.pdf",
+      "page": 1,
+      "position": 0,
+      "text": "Setup: place the board."
+    }
+  ]
+}
+```
+
+A chunk is at most 1000 characters and never crosses a page, so `page` is always exact. Line breaks inside a paragraph are where the PDF wrapped its lines, so they are treated as spaces. A chunk ends at a paragraph break, sentence end or space, in that order of preference, and the last 150 characters are repeated at the start of the next chunk on the same page so a sentence cut at the edge is whole in one of them. `position` counts chunks from 0 across the whole document. `size` and `overlap` record the settings the chunks were made with, so documents split with older settings can be found if the defaults change. A page with no text makes no chunks. PDFs uploaded before chunking existed have no `chunks.json`; upload them again.
+
 ## Docker
 
 Build and run locally (starts both `ti` and Ollama):

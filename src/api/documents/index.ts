@@ -11,6 +11,7 @@ import { sendError } from '../../middleware/errors.ts';
 import { removeDirectoryQuietly, writeJsonFile } from '../../utils/stagedFiles.ts';
 import { requestProject } from '../projects/requestProject.ts';
 import { INCOMING_DIR, projectDocumentsDirectory } from '../projects/storage.ts';
+import { chunkDocument, DEFAULT_CHUNK_OVERLAP, DEFAULT_CHUNK_SIZE } from './chunking.ts';
 import { extractPages, UnreadablePdfError } from './extraction.ts';
 import { recognizePages, withOcr, type RecognizePages } from './ocr.ts';
 import { listDocuments, METADATA_NAME, type DocumentMetadata } from './storage.ts';
@@ -21,6 +22,7 @@ const PDF_MARKER = Buffer.from('%PDF-');
 const MAX_FILENAME_LENGTH = 255;
 const STORED_PDF_NAME = 'original.pdf';
 const TEXT_NAME = 'text.json';
+const CHUNKS_NAME = 'chunks.json';
 // Uploads are assembled in incoming/ and renamed under the project once complete, so a crash
 // mid-upload never leaves a half-written document where later steps will look.
 
@@ -187,9 +189,20 @@ const storeDocument = async (
 
 		await writeJsonFile(path.join(document.directory, TEXT_NAME), { pages });
 
+		const filename = displayFilename(file.originalname);
+		const projectId = requestProject(response).id;
+
+		// Chunks are stored too, so embedding never has to re-split the text. The settings are kept with
+		// them so that, if the defaults change, documents split with the old ones can be found.
+		await writeJsonFile(path.join(document.directory, CHUNKS_NAME), {
+			size: DEFAULT_CHUNK_SIZE,
+			overlap: DEFAULT_CHUNK_OVERLAP,
+			chunks: chunkDocument({ projectId, documentId: document.id, filename, pages }),
+		});
+
 		const metadata: DocumentMetadata = {
 			id: document.id,
-			filename: displayFilename(file.originalname),
+			filename,
 			size: file.size,
 			pageCount: pages.length,
 			uploadedAt: new Date().toISOString(),
@@ -197,7 +210,7 @@ const storeDocument = async (
 
 		await writeMetadata(path.join(document.directory, METADATA_NAME), metadata);
 
-		const documentsDir = projectDocumentsDirectory(dataDir, requestProject(response).id);
+		const documentsDir = projectDocumentsDirectory(dataDir, projectId);
 
 		await fs.mkdir(documentsDir, { recursive: true });
 		await fs.rename(document.directory, path.join(documentsDir, document.id));
