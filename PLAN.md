@@ -89,7 +89,7 @@ Synology
       ├── PDF processing
       ├── Embeddings
       ├── RAG
-      ├── Vector database
+      ├── Vector search (in-process, no database)
       └── Local LLM
 ```
 
@@ -165,6 +165,8 @@ When an architectural decision is made, document it here.
 ## Phase 4
 
 * **Embeddings:** Each chunk is embedded when a PDF is uploaded, in the same request, straight after chunking, by Ollama's `/api/embed` — the same local server that runs the chat model, so no document text leaves the machine and no new service is added. The model is `OLLAMA_EMBEDDING_MODEL`, default `nomic-embed-text` (about 270MB, 768 dimensions, runs on a CPU-only NAS). It is pulled once with `ollama pull`, like the chat model. Chunks are sent in batches of 32, each batch bounded by `OLLAMA_TIMEOUT_MS`, and the work stops if the client disconnects. `nomic-embed-text` is trained with task labels, so documents are embedded as `search_document: <text>` and the RAG step must embed a question as `search_query: <question>` (`EmbedTexts` takes a `'document' | 'query'` kind for this); other models get the text unchanged. The label follows from the model name, which is stored with the vectors, so changing `OLLAMA_EMBEDDING_MODEL` means re-uploading documents. The result is `embeddings.json` beside `chunks.json`, written as compact one-line JSON (768 numbers per chunk on their own indented lines would roughly double it): `{ "model": "<name>", "embeddings": [{ "chunkId": "<documentId>:<position>", "vector": [...] }] }`. A PDF with no text stores an empty list. Because OCR can take minutes and a missing model is the likeliest setup mistake, the upload embeds a one-word probe right after text extraction and before OCR, so that failure costs a moment instead of a finished OCR run. Any embedding failure (Ollama unreachable or timed out, model missing, unusable response) is `503` with the reason logged, and nothing is kept, so a stored document always has vectors. **Uploads therefore now need Ollama running with the embedding model pulled**; before this they did not. The vectors live in a plain file for now: the vector database step decides where they are searched from, and may load them from here. Documents uploaded before this step have no `embeddings.json` and are not migrated.
+
+* **Vector search:** `createSearchChunks` in `src/api/documents/search.ts` returns `SearchChunks`: `(projectId, vector, limit)` gives the `limit` chunks of that project closest in meaning to a question vector, best first, each as `{ chunk, score }`. The chunk is the stored one (`filename`, `page`, `text`, ...), so citations come from real retrieved chunks. Search is exact cosine similarity, brute force, over one project's documents only; no vector database is used (see Phase 4, step 12). Each stored vector is scaled to length 1 when its document is loaded, and the question is scaled once per search, so scoring a chunk is a dot product. Documents never change once stored, so each is read from disk once and kept in memory (a `Float32Array` per document, about 3KB per 768-number chunk). There is nothing to invalidate: every search lists the project's documents first, starts loading the ones it has not seen and drops the ones that are gone. The load itself is what is kept, so searches that arrive together share one read. A document is left out of search, and logged once with `console.warn`, when it has no `embeddings.json` (uploaded before embeddings existed) or its vectors came from a different model than `OLLAMA_EMBEDDING_MODEL`; upload it again to include it. `name` and `name:latest` count as the same model, as they do for Ollama, but any other tag does not. A PDF with no text has no chunks to return. A damaged file, or a question vector whose size differs from the stored ones, throws instead of returning partial results, because an answer built from only some of the documents can wrongly say something is not in them. The documents that did load stay cached and the damaged one is read again on the next search, so fixing the file is enough. The question must be embedded as a `'query'` with the configured model before calling it. Nothing calls it yet: RAG chat (step 13) is its first caller.
 
 ---
 
@@ -365,20 +367,13 @@ Done at upload time, right after chunking; see the Phase 4 Decisions for how.
 
 ---
 
-### 12. Vector Database
+### 12. Vector Database ✅
 
-Select and integrate a vector database.
+Decision: **no vector database.** Search is exact cosine similarity, computed in the API process over the vectors already stored in `embeddings.json`.
 
-The initial implementation should favor simplicity and low maintenance.
+TI is a home deployment holding about four projects with a few PDFs each, which is a few thousand chunks. Comparing a question with every one of them takes milliseconds, so a database's approximate indexes would add nothing. Qdrant or PostgreSQL/pgvector would also be another service to run, back up and upgrade on the NAS, against the "simplicity and low maintenance" goal.
 
-Candidate technologies may include:
-
-* SQLite-based vector storage
-* Qdrant
-* PostgreSQL/pgvector
-* Other lightweight local options
-
-Do not choose a vector database until the requirements are clearer.
+Revisit when the first search after a restart becomes slow or the vectors strain the NAS's memory, which is likelier than the search itself: every project's `embeddings.json` is parsed into memory once per restart, and at around 100,000 chunks that is several hundred MB of JSON. Also revisit if TI gains many concurrent users or needs metadata filtering or hybrid keyword search. A binary vector file would be the first, cheapest fix. If that is not enough, the next step would be SQLite with `sqlite-vec`, which adds no service. Only `createSearchChunks` would change, because RAG calls it through the `SearchChunks` type.
 
 ---
 
