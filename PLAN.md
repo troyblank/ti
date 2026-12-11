@@ -162,6 +162,10 @@ When an architectural decision is made, document it here.
 * **Reading back:** `GET /api/projects/:projectId` returns one project and `GET /api/projects/:projectId/documents` lists its PDFs as the same `metadata.json` objects the upload returns (`id`, `filename`, `size`, `pageCount`, `uploadedAt`; a document uploaded before text extraction existed has no `pageCount`), oldest upload first, breaking ties by id. The list never includes page text. Folders in `documents/` whose names are not generated ids (such as the NAS's `@eaDir`) are skipped; a document whose `metadata.json` is missing or invalid is a generic `500`, as for projects. An unknown or malformed project id is `404`. These exist so `ti-web` can show a project's name and what has been uploaded.
 * **Project chat:** Questions are asked inside a project, so there is no chat route outside one. The model still receives no document text. Binding the route to a project is the boundary this step puts in place. Grounding the answer in that project's documents arrives with RAG (step 13). Until then a project chat behaves like the earlier chat endpoint.
 
+## Phase 4
+
+* **Embeddings:** Each chunk is embedded when a PDF is uploaded, in the same request, straight after chunking, by Ollama's `/api/embed` — the same local server that runs the chat model, so no document text leaves the machine and no new service is added. The model is `OLLAMA_EMBEDDING_MODEL`, default `nomic-embed-text` (about 270MB, 768 dimensions, runs on a CPU-only NAS). It is pulled once with `ollama pull`, like the chat model. Chunks are sent in batches of 32, each batch bounded by `OLLAMA_TIMEOUT_MS`, and the work stops if the client disconnects. `nomic-embed-text` is trained with task labels, so documents are embedded as `search_document: <text>` and the RAG step must embed a question as `search_query: <question>` (`EmbedTexts` takes a `'document' | 'query'` kind for this); other models get the text unchanged. The label follows from the model name, which is stored with the vectors, so changing `OLLAMA_EMBEDDING_MODEL` means re-uploading documents. The result is `embeddings.json` beside `chunks.json`, written as compact one-line JSON (768 numbers per chunk on their own indented lines would roughly double it): `{ "model": "<name>", "embeddings": [{ "chunkId": "<documentId>:<position>", "vector": [...] }] }`. A PDF with no text stores an empty list. Because OCR can take minutes and a missing model is the likeliest setup mistake, the upload embeds a one-word probe right after text extraction and before OCR, so that failure costs a moment instead of a finished OCR run. Any embedding failure (Ollama unreachable or timed out, model missing, unusable response) is `503` with the reason logged, and nothing is kept, so a stored document always has vectors. **Uploads therefore now need Ollama running with the embedding model pulled**; before this they did not. The vectors live in a plain file for now: the vector database step decides where they are searched from, and may load them from here. Documents uploaded before this step have no `embeddings.json` and are not migrated.
+
 ---
 
 # Development Roadmap
@@ -337,7 +341,7 @@ Done at upload time, right after text extraction; see the Phase 3 Decisions for 
 
 # Phase 4 — RAG
 
-### 10. Document Chunking
+### 10. Document Chunking ✅
 
 Split extracted document text into chunks appropriate for embedding and retrieval.
 
@@ -351,11 +355,13 @@ Chunks should retain metadata such as:
 
 ---
 
-### 11. Embeddings
+### 11. Embeddings ✅
 
 Use a local embedding model.
 
 The embedding model should run locally rather than sending document content to an external service.
+
+Done at upload time, right after chunking; see the Phase 4 Decisions for how.
 
 ---
 

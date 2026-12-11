@@ -6,6 +6,7 @@ export type Config = {
 	corsOrigins: string[];
 	ollamaUrl: string;
 	ollamaModel: string;
+	ollamaEmbeddingModel: string;
 	ollamaTimeoutMs: number;
 	dataDir: string;
 	maxPdfBytes: number;
@@ -15,6 +16,8 @@ const DEFAULT_PORT = 3000;
 const DEFAULT_HOST = '0.0.0.0';
 const DEFAULT_OLLAMA_URL = 'http://localhost:11434';
 const DEFAULT_OLLAMA_MODEL = 'llama3.2:3b';
+// A small (about 270MB) embedding model that runs comfortably on a CPU-only NAS.
+const DEFAULT_OLLAMA_EMBEDDING_MODEL = 'nomic-embed-text';
 // Under Node fetch's own 300s headers timeout, so TI's clearer 504 always fires first.
 const DEFAULT_OLLAMA_TIMEOUT_MS = 240_000;
 const DEFAULT_DATA_DIR = 'data';
@@ -108,6 +111,7 @@ export const loadConfig = (env: NodeJS.ProcessEnv = process.env): Config => ({
 	corsOrigins: parseList(env.CORS_ORIGIN),
 	ollamaUrl: parseOllamaUrl(env.OLLAMA_URL),
 	ollamaModel: env.OLLAMA_MODEL?.trim() || DEFAULT_OLLAMA_MODEL,
+	ollamaEmbeddingModel: env.OLLAMA_EMBEDDING_MODEL?.trim() || DEFAULT_OLLAMA_EMBEDDING_MODEL,
 	ollamaTimeoutMs: parseOllamaTimeout(env.OLLAMA_TIMEOUT_MS),
 	dataDir: parseDataDir(env.DATA_DIR),
 	maxPdfBytes: parseMaxPdfBytes(env.MAX_PDF_BYTES),

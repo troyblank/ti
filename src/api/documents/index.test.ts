@@ -12,19 +12,22 @@ import { createApp } from '../../app.ts';
 import { errorHandler } from '../../middleware/errors.ts';
 import { buildPdf } from '../../testing/buildPdf.ts';
 import { buildScannedPdf } from '../../testing/buildScannedPdf.ts';
+import { mockEmbeddings } from '../../testing/mockEmbeddings.ts';
 import { isEnoent } from '../../utils/isEnoent.ts';
 import { setRequestProject } from '../projects/requestProject.ts';
+import { EmbeddingUnavailableError, type EmbedTexts } from './embeddings.ts';
 import { UnreadablePdfError } from './extraction.ts';
 import type { RecognizePages } from './ocr.ts';
 import { createDocumentsRouter, displayFilename } from './index.ts';
 
 const PDF = buildPdf(['Free movement costs one action.']);
-const STORED_FILES = ['chunks.json', 'metadata.json', 'original.pdf', 'text.json'];
+const STORED_FILES = ['chunks.json', 'embeddings.json', 'metadata.json', 'original.pdf', 'text.json'];
 
 const configFor = (dataDir: string, maxPdfBytes = 1024 * 1024) => ({
 	corsOrigins: ['http://localhost:5173'],
 	ollamaUrl: 'http://ollama.test:11434',
 	ollamaModel: 'llama3.2:3b',
+	ollamaEmbeddingModel: 'nomic-embed-text',
 	ollamaTimeoutMs: 60_000,
 	dataDir,
 	maxPdfBytes,
@@ -65,6 +68,11 @@ const waitFor = async (condition: () => Promise<boolean>) => {
 
 	throw new Error('Condition was not met in time.');
 };
+
+// Uploads embed their chunks with Ollama; tests answer that request instead of needing a model.
+beforeEach(() => {
+	mockEmbeddings();
+});
 
 describe('displayFilename', () => {
 	it.each([
@@ -438,8 +446,6 @@ describe('POST /api/projects/:projectId/documents', () => {
 	});
 
 	it('Stores an uploaded PDF and returns its id, name, size, page count, and upload time.', async () => {
-		const fetchMock = jest.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('should not be called'));
-
 		const response = await request(app).post(uploadUrl()).attach('file', PDF, 'rules.pdf');
 
 		expect(response.status).toBe(201);
@@ -462,7 +468,6 @@ describe('POST /api/projects/:projectId/documents', () => {
 		expect(metadata).toEqual(response.body);
 		expect((await fs.readdir(directory)).sort()).toEqual(STORED_FILES);
 		expect(await listDocuments(dataDir, 'incoming')).toEqual([]);
-		expect(fetchMock).not.toHaveBeenCalled();
 	});
 
 	it('Saves the text of each page, numbered from 1, beside the PDF.', async () => {
@@ -501,6 +506,67 @@ describe('POST /api/projects/:projectId/documents', () => {
 				{ ...base, id: `${response.body.id}:1`, page: 3, position: 1, text: 'Combat: roll two dice.' },
 			],
 		});
+	});
+
+	it('Embeds every chunk with the local model and stores the vectors beside the chunks.', async () => {
+		const rulebook = buildPdf(['Setup: place the board.', '', 'Combat: roll two dice.']);
+		const fetchMock = mockEmbeddings();
+
+		const response = await request(app).post(uploadUrl()).attach('file', rulebook, 'rules.pdf');
+
+		expect(response.status).toBe(201);
+
+		const stored = JSON.parse(await fs.readFile(path.join(storedDirectory(response.body.id), 'embeddings.json'), 'utf8'));
+
+		expect(stored).toEqual({
+			model: 'nomic-embed-text',
+			embeddings: [
+				{ chunkId: `${response.body.id}:0`, vector: [0, 0.5] },
+				{ chunkId: `${response.body.id}:1`, vector: [1, 0.5] },
+			],
+		});
+		// The first request is the probe made before OCR; the second embeds the chunks.
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+		expect(fetchMock.mock.calls[1]?.[0]).toBe('http://ollama.test:11434/api/embed');
+		expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))).toEqual({
+			model: 'nomic-embed-text',
+			input: ['search_document: Setup: place the board.', 'search_document: Combat: roll two dice.'],
+		});
+	});
+
+	it('Stores no vectors, and embeds nothing beyond the probe, for a PDF with no text.', async () => {
+		const fetchMock = mockEmbeddings();
+
+		const response = await request(app).post(uploadUrl()).attach('file', buildPdf(['']), 'blank.pdf');
+
+		expect(response.status).toBe(201);
+		expect(JSON.parse(await fs.readFile(path.join(storedDirectory(response.body.id), 'embeddings.json'), 'utf8'))).toEqual({
+			model: 'nomic-embed-text',
+			embeddings: [],
+		});
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+	});
+
+	it('Writes the vectors as compact JSON, since they are large and only read by the program.', async () => {
+		const response = await request(app).post(uploadUrl()).attach('file', PDF, 'rules.pdf');
+		const raw = await fs.readFile(path.join(storedDirectory(response.body.id), 'embeddings.json'), 'utf8');
+
+		expect(raw).not.toMatch(/\t/);
+		expect(raw.trimEnd().split('\n')).toHaveLength(1);
+	});
+
+	it('Answers 503, logs why, and keeps nothing when the embedding model cannot be reached.', async () => {
+		const consoleError = jest.spyOn(console, 'error').mockImplementation(() => {});
+
+		jest.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('connect ECONNREFUSED'));
+
+		const response = await request(app).post(uploadUrl()).attach('file', PDF, 'rules.pdf');
+
+		expect(response.status).toBe(503);
+		expect(response.body).toEqual({ error: 'Service Unavailable' });
+		expect(consoleError).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining('ECONNREFUSED') }));
+		expect(await listDocuments(dataDir, path.join('projects', projectId, 'documents'))).toEqual([]);
+		expect(await listDocuments(dataDir, 'incoming')).toEqual([]);
 	});
 
 	it('Keeps a page that has no text so later page numbers still match the PDF.', async () => {
@@ -833,7 +899,7 @@ describe('POST /api/projects/:projectId/documents with scanned pages', () => {
 		JSON.parse(await fs.readFile(path.join(storedDirectory(documentId), 'text.json'), 'utf8'));
 
 	// The documents router with OCR swapped for a stand-in, so these tests do not wait on a real OCR run.
-	const appWithOcr = (recognize: RecognizePages) => {
+	const appWithOcr = (recognize: RecognizePages, embed?: EmbedTexts) => {
 		const app = express();
 
 		app.use(
@@ -842,7 +908,7 @@ describe('POST /api/projects/:projectId/documents with scanned pages', () => {
 				setRequestProject(response, { id: String(request.params.projectId), name: 'Frosthaven', createdAt: '2026-12-01T00:00:00.000Z' });
 				next();
 			},
-			createDocumentsRouter(configFor(dataDir), undefined, recognize),
+			createDocumentsRouter(configFor(dataDir), undefined, recognize, embed),
 		);
 		app.use(errorHandler);
 
@@ -907,24 +973,17 @@ describe('POST /api/projects/:projectId/documents with scanned pages', () => {
 		]);
 	});
 
-	it('Stops OCR and keeps nothing, quietly, when the client disconnects while it runs.', async () => {
-		const consoleError = jest.spyOn(console, 'error').mockImplementation(() => {});
-		let signalSeen: AbortSignal | undefined;
-		const recognize = jest.fn<RecognizePages>(
-			(_pdf, _pages, signal) =>
-				new Promise((_resolve, reject) => {
-					signalSeen = signal;
-					signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
-				}),
-		);
-		const server = appWithOcr(recognize).listen(0, '127.0.0.1');
+	// Starts an upload on a real socket, waits until `started` says the work is under way, then hangs up.
+	// Returns once the server has had time to clean up, so the caller can check nothing was stored or logged.
+	const uploadThenHangUp = async (app: express.Express, pdf: Buffer, started: () => boolean, stopped: () => boolean) => {
+		const server = app.listen(0, '127.0.0.1');
 		await once(server, 'listening');
 
 		try {
 			const boundary = 'ti-test-boundary';
 			const body = Buffer.concat([
 				Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="scan.pdf"\r\n\r\n`),
-				buildPdf(['']),
+				pdf,
 				Buffer.from(`\r\n--${boundary}--\r\n`),
 			]);
 			const client = http.request({
@@ -938,17 +997,77 @@ describe('POST /api/projects/:projectId/documents with scanned pages', () => {
 			client.on('error', () => {});
 			client.end(body);
 
-			await waitFor(async () => recognize.mock.calls.length === 1);
+			await waitFor(async () => started());
 			client.destroy();
-			await waitFor(async () => signalSeen?.aborted === true);
+			await waitFor(async () => stopped());
 			await waitFor(async () => (await listDocuments(dataDir, 'incoming')).length === 0);
 			await new Promise((resolve) => setTimeout(resolve, 50));
 		} finally {
 			server.closeAllConnections();
 			server.close();
 		}
+	};
+
+	it('Stops OCR and keeps nothing, quietly, when the client disconnects while it runs.', async () => {
+		const consoleError = jest.spyOn(console, 'error').mockImplementation(() => {});
+		let signalSeen: AbortSignal | undefined;
+		const recognize = jest.fn<RecognizePages>(
+			(_pdf, _pages, signal) =>
+				new Promise((_resolve, reject) => {
+					signalSeen = signal;
+					signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+				}),
+		);
+
+		await uploadThenHangUp(
+			appWithOcr(recognize),
+			buildPdf(['']),
+			() => recognize.mock.calls.length === 1,
+			() => signalSeen?.aborted === true,
+		);
 
 		expect(consoleError).not.toHaveBeenCalled();
+		expect(await listDocuments(dataDir, documentsFolder())).toEqual([]);
+	});
+
+	it('Stops embedding and keeps nothing, quietly, when the client disconnects while it runs.', async () => {
+		const consoleError = jest.spyOn(console, 'error').mockImplementation(() => {});
+		let signalSeen: AbortSignal | undefined;
+		// The first call is the probe made before OCR; the second embeds the chunks and never finishes on its own.
+		const embed = jest
+			.fn<EmbedTexts>()
+			.mockResolvedValueOnce([[1, 2]])
+			.mockImplementationOnce(
+				(_texts, _kind, signal) =>
+					new Promise((_resolve, reject) => {
+						signalSeen = signal;
+						signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+					}),
+			);
+
+		await uploadThenHangUp(
+			appWithOcr(async () => new Map(), embed),
+			PDF,
+			() => embed.mock.calls.length === 2,
+			() => signalSeen?.aborted === true,
+		);
+
+		expect(consoleError).not.toHaveBeenCalled();
+		expect(await listDocuments(dataDir, documentsFolder())).toEqual([]);
+	});
+
+	it('Checks the embedding model before starting OCR, so a missing model does not cost minutes of OCR.', async () => {
+		const consoleError = jest.spyOn(console, 'error').mockImplementation(() => {});
+		const recognize = jest.fn<RecognizePages>(async () => new Map([[1, 'Read from the scan.']]));
+		const embed = jest.fn<EmbedTexts>().mockRejectedValue(new EmbeddingUnavailableError('model not found'));
+
+		const response = await request(appWithOcr(recognize, embed)).post(uploadUrl()).attach('file', buildPdf(['']), 'scan.pdf');
+
+		expect(response.status).toBe(503);
+		expect(response.body).toEqual({ error: 'Service Unavailable' });
+		expect(embed).toHaveBeenCalledTimes(1);
+		expect(recognize).not.toHaveBeenCalled();
+		expect(consoleError).toHaveBeenCalledTimes(1);
 		expect(await listDocuments(dataDir, documentsFolder())).toEqual([]);
 	});
 

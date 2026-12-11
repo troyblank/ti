@@ -10,19 +10,21 @@ describe('loadConfig', () => {
 			corsOrigins: [],
 			ollamaUrl: 'http://localhost:11434',
 			ollamaModel: 'llama3.2:3b',
+			ollamaEmbeddingModel: 'nomic-embed-text',
 			ollamaTimeoutMs: 240000,
 			dataDir: path.resolve('data'),
 			maxPdfBytes: 100 * 1024 * 1024,
 		});
 	});
 
-	it('Treats blank PORT, HOST, OLLAMA_URL, OLLAMA_MODEL, OLLAMA_TIMEOUT_MS, DATA_DIR and MAX_PDF_BYTES values as unset.', () => {
+	it('Treats blank PORT, HOST, OLLAMA_URL, OLLAMA_MODEL, OLLAMA_EMBEDDING_MODEL, OLLAMA_TIMEOUT_MS, DATA_DIR and MAX_PDF_BYTES values as unset.', () => {
 		expect(
 			loadConfig({
 				PORT: '  ',
 				HOST: '  ',
 				OLLAMA_URL: '  ',
 				OLLAMA_MODEL: '  ',
+				OLLAMA_EMBEDDING_MODEL: '  ',
 				OLLAMA_TIMEOUT_MS: '  ',
 				DATA_DIR: '  ',
 				MAX_PDF_BYTES: '  ',
@@ -32,10 +34,15 @@ describe('loadConfig', () => {
 			host: '0.0.0.0',
 			ollamaUrl: 'http://localhost:11434',
 			ollamaModel: 'llama3.2:3b',
+			ollamaEmbeddingModel: 'nomic-embed-text',
 			ollamaTimeoutMs: 240000,
 			dataDir: path.resolve('data'),
 			maxPdfBytes: 100 * 1024 * 1024,
 		});
+	});
+
+	it('Reads the embedding model from the environment.', () => {
+		expect(loadConfig({ OLLAMA_EMBEDDING_MODEL: ' mxbai-embed-large ' }).ollamaEmbeddingModel).toBe('mxbai-embed-large');
 	});
 
 	it('Reads the port and host from the environment.', () => {

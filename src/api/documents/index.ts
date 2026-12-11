@@ -12,6 +12,7 @@ import { removeDirectoryQuietly, writeJsonFile } from '../../utils/stagedFiles.t
 import { requestProject } from '../projects/requestProject.ts';
 import { INCOMING_DIR, projectDocumentsDirectory } from '../projects/storage.ts';
 import { chunkDocument, DEFAULT_CHUNK_OVERLAP, DEFAULT_CHUNK_SIZE } from './chunking.ts';
+import { createEmbedTexts, EmbeddingUnavailableError, type EmbedTexts } from './embeddings.ts';
 import { extractPages, UnreadablePdfError } from './extraction.ts';
 import { recognizePages, withOcr, type RecognizePages } from './ocr.ts';
 import { deleteDocument, listDocuments, METADATA_NAME, type DocumentMetadata } from './storage.ts';
@@ -23,10 +24,11 @@ const MAX_FILENAME_LENGTH = 255;
 const STORED_PDF_NAME = 'original.pdf';
 const TEXT_NAME = 'text.json';
 const CHUNKS_NAME = 'chunks.json';
+const EMBEDDINGS_NAME = 'embeddings.json';
 // Uploads are assembled in incoming/ and renamed under the project once complete, so a crash
 // mid-upload never leaves a half-written document where later steps will look.
 
-export type DocumentsConfig = Pick<Config, 'dataDir' | 'maxPdfBytes'>;
+export type DocumentsConfig = Pick<Config, 'dataDir' | 'maxPdfBytes' | 'ollamaUrl' | 'ollamaEmbeddingModel' | 'ollamaTimeoutMs'>;
 
 type StagedDocument = {
 	id: string;
@@ -139,6 +141,8 @@ const storeDocument = async (
 	dataDir: string,
 	writeMetadata: (filePath: string, metadata: DocumentMetadata) => Promise<void>,
 	recognize: RecognizePages,
+	embed: EmbedTexts,
+	embeddingModel: string,
 ) => {
 	if (error) {
 		if (document !== undefined) {
@@ -185,7 +189,13 @@ const storeDocument = async (
 		const pdf = await fs.readFile(file.path);
 		// Page text is stored beside the PDF so later steps (chunking, embedding) never have to re-read it.
 		// Pages with little or no text layer (scans) are read by OCR; pages that already have text never are.
-		const { pages } = await withOcr(pdf, await extractPages(pdf), recognize, clientGone.signal);
+		const extracted = await extractPages(pdf);
+
+		// Embedding is the last slow step, and it fails when the model was never pulled or Ollama is down.
+		// A one-word request finds that out now, in a moment, instead of after minutes of OCR on a large scan.
+		await embed(['probe'], 'document', clientGone.signal);
+
+		const { pages } = await withOcr(pdf, extracted, recognize, clientGone.signal);
 
 		await writeJsonFile(path.join(document.directory, TEXT_NAME), { pages });
 
@@ -194,11 +204,31 @@ const storeDocument = async (
 
 		// Chunks are stored too, so embedding never has to re-split the text. The settings are kept with
 		// them so that, if the defaults change, documents split with the old ones can be found.
+		const chunks = chunkDocument({ projectId, documentId: document.id, filename, pages });
+
 		await writeJsonFile(path.join(document.directory, CHUNKS_NAME), {
 			size: DEFAULT_CHUNK_SIZE,
 			overlap: DEFAULT_CHUNK_OVERLAP,
-			chunks: chunkDocument({ projectId, documentId: document.id, filename, pages }),
+			chunks,
 		});
+
+		// Each chunk becomes a vector, made locally by Ollama, so search can later find chunks by meaning.
+		// The model is kept with the vectors: vectors from different models cannot be compared.
+		const vectors = await embed(
+			chunks.map((chunk) => chunk.text),
+			'document',
+			clientGone.signal,
+		);
+
+		// Compact: 768 numbers per chunk on their own indented lines would make this file about twice the size.
+		await writeJsonFile(
+			path.join(document.directory, EMBEDDINGS_NAME),
+			{
+				model: embeddingModel,
+				embeddings: chunks.map((chunk, index) => ({ chunkId: chunk.id, vector: vectors[index] })),
+			},
+			'',
+		);
 
 		const metadata: DocumentMetadata = {
 			id: document.id,
@@ -230,6 +260,15 @@ const storeDocument = async (
 			return;
 		}
 
+		// Ollama or the embedding model is not usable. The reason is logged; the client only learns the
+		// service is unavailable, so it can be retried once the model is pulled or Ollama is back.
+		if (failure instanceof EmbeddingUnavailableError) {
+			console.error(failure);
+			sendError(response, 503);
+
+			return;
+		}
+
 		throw failure;
 	}
 };
@@ -240,10 +279,12 @@ const storeDocument = async (
 // Mounted at /api/projects/:projectId/documents. The caller has already checked the project exists.
 // Bytes are kept as projects/<projectId>/documents/<id>/original.pdf, so a filename can never choose a path.
 export const createDocumentsRouter = (
-	{ dataDir, maxPdfBytes }: DocumentsConfig,
+	config: DocumentsConfig,
 	writeMetadata: (filePath: string, metadata: DocumentMetadata) => Promise<void> = writeJsonFile,
 	recognize: RecognizePages = recognizePages,
+	embed: EmbedTexts = createEmbedTexts(config),
 ): Router => {
+	const { dataDir, maxPdfBytes, ollamaEmbeddingModel } = config;
 	const router = Router();
 	const staged = new WeakMap<Request, StagedDocument>();
 
@@ -282,7 +323,7 @@ export const createDocumentsRouter = (
 
 	router.post('/', (request, response, next) => {
 		upload(request, response, (uploadError?: unknown) => {
-			void storeDocument(request, response, next, uploadError, staged.get(request), dataDir, writeMetadata, recognize).catch(next);
+			void storeDocument(request, response, next, uploadError, staged.get(request), dataDir, writeMetadata, recognize, embed, ollamaEmbeddingModel).catch(next);
 		});
 	});
 
