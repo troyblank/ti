@@ -15,7 +15,7 @@ import { chunkDocument, DEFAULT_CHUNK_OVERLAP, DEFAULT_CHUNK_SIZE } from './chun
 import { createEmbedTexts, EmbeddingUnavailableError, type EmbedTexts } from './embeddings.ts';
 import { extractPages, UnreadablePdfError } from './extraction.ts';
 import { recognizePages, withOcr, type RecognizePages } from './ocr.ts';
-import { deleteDocument, listDocuments, METADATA_NAME, type DocumentMetadata } from './storage.ts';
+import { CHUNKS_NAME, deleteDocument, EMBEDDINGS_NAME, listDocuments, METADATA_NAME, type DocumentMetadata } from './storage.ts';
 
 // The PDF spec allows the header anywhere in the first 1024 bytes.
 const PDF_HEADER_BYTES = 1024;
@@ -23,8 +23,6 @@ const PDF_MARKER = Buffer.from('%PDF-');
 const MAX_FILENAME_LENGTH = 255;
 const STORED_PDF_NAME = 'original.pdf';
 const TEXT_NAME = 'text.json';
-const CHUNKS_NAME = 'chunks.json';
-const EMBEDDINGS_NAME = 'embeddings.json';
 // Uploads are assembled in incoming/ and renamed under the project once complete, so a crash
 // mid-upload never leaves a half-written document where later steps will look.
 

@@ -8,6 +8,8 @@ import { removeDirectoryQuietly } from '../../utils/stagedFiles.ts';
 import { INCOMING_DIR, projectDocumentsDirectory } from '../projects/storage.ts';
 
 export const METADATA_NAME = 'metadata.json';
+export const CHUNKS_NAME = 'chunks.json';
+export const EMBEDDINGS_NAME = 'embeddings.json';
 
 export type DocumentMetadata = {
 	id: string;
