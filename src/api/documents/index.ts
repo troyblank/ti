@@ -12,6 +12,7 @@ import { removeDirectoryQuietly, writeJsonFile } from '../../utils/stagedFiles.t
 import { requestProject } from '../projects/requestProject.ts';
 import { INCOMING_DIR, projectDocumentsDirectory } from '../projects/storage.ts';
 import { extractPages, UnreadablePdfError } from './extraction.ts';
+import { recognizePages, withOcr, type RecognizePages } from './ocr.ts';
 import { listDocuments, METADATA_NAME, type DocumentMetadata } from './storage.ts';
 
 // The PDF spec allows the header anywhere in the first 1024 bytes.
@@ -135,6 +136,7 @@ const storeDocument = async (
 	document: StagedDocument | undefined,
 	dataDir: string,
 	writeMetadata: (filePath: string, metadata: DocumentMetadata) => Promise<void>,
+	recognize: RecognizePages,
 ) => {
 	if (error) {
 		if (document !== undefined) {
@@ -168,9 +170,20 @@ const storeDocument = async (
 		return;
 	}
 
+	// OCR can run for minutes. If the client gives up meanwhile, stop reading pages nobody is waiting for.
+	const clientGone = new AbortController();
+
+	response.once('close', () => {
+		if (!response.writableFinished) {
+			clientGone.abort();
+		}
+	});
+
 	try {
-		// Page text is stored beside the PDF so later steps (OCR, chunking) never have to re-read it.
-		const { pages } = await extractPages(await fs.readFile(file.path));
+		const pdf = await fs.readFile(file.path);
+		// Page text is stored beside the PDF so later steps (chunking, embedding) never have to re-read it.
+		// Pages with little or no text layer (scans) are read by OCR; pages that already have text never are.
+		const { pages } = await withOcr(pdf, await extractPages(pdf), recognize, clientGone.signal);
 
 		await writeJsonFile(path.join(document.directory, TEXT_NAME), { pages });
 
@@ -192,6 +205,11 @@ const storeDocument = async (
 	} catch (failure) {
 		await removeDirectoryQuietly(document.directory);
 
+		// The client hung up during OCR, which is what stopped it. No one is listening and nothing failed.
+		if (clientGone.signal.aborted && failure === clientGone.signal.reason) {
+			return;
+		}
+
 		// Passed the %PDF- check but is not a readable PDF. Nothing is kept.
 		if (failure instanceof UnreadablePdfError) {
 			sendError(response, 422);
@@ -210,6 +228,7 @@ const storeDocument = async (
 export const createDocumentsRouter = (
 	{ dataDir, maxPdfBytes }: DocumentsConfig,
 	writeMetadata: (filePath: string, metadata: DocumentMetadata) => Promise<void> = writeJsonFile,
+	recognize: RecognizePages = recognizePages,
 ): Router => {
 	const router = Router();
 	const staged = new WeakMap<Request, StagedDocument>();
@@ -237,7 +256,7 @@ export const createDocumentsRouter = (
 
 	router.post('/', (request, response, next) => {
 		upload(request, response, (uploadError?: unknown) => {
-			void storeDocument(request, response, next, uploadError, staged.get(request), dataDir, writeMetadata).catch(next);
+			void storeDocument(request, response, next, uploadError, staged.get(request), dataDir, writeMetadata, recognize).catch(next);
 		});
 	});
 

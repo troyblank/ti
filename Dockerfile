@@ -8,6 +8,10 @@ WORKDIR /app
 COPY package.json yarn.lock ./
 RUN yarn install --frozen-lockfile --production
 
+# Yarn 1 installs every libc build of the canvas module and both Tesseract language sets. Alpine only
+# uses the musl build, and OCR only reads the small model (4.0.0_best_int), so drop the rest (about 45MB).
+RUN rm -rf node_modules/@napi-rs/canvas-linux-*-gnu node_modules/@tesseract.js-data/eng/4.0.0
+
 # ---- Runtime ----------------------------------------------------------------
 FROM node:24-alpine
 

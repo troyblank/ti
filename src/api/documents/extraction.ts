@@ -19,8 +19,17 @@ export class UnreadablePdfError extends Error {}
 // What pdf.js throws for a file it cannot read. Anything else (out of memory, a bug) is our fault, not the file's.
 const UNREADABLE_PDF_ERRORS = new Set(['InvalidPDFException', 'PasswordException', 'FormatError', 'XRefParseException']);
 
+// Turns what pdf.js throws for a file it cannot read into UnreadablePdfError; anything else is rethrown as it is.
+export const rethrowIfUnreadable = (error: unknown): never => {
+	if (error instanceof Error && UNREADABLE_PDF_ERRORS.has(error.name)) {
+		throw new UnreadablePdfError('The PDF could not be read.', { cause: error });
+	}
+
+	throw error;
+};
+
 // Reads the text of every page, in order. A page with no text layer (a scan, for example) is
-// kept with empty text so page numbers always match the original PDF; OCR (a later step) fills those in.
+// kept with empty text so page numbers always match the original PDF; OCR (see ocr.ts) fills those in.
 export const extractPages = async (pdf: Buffer): Promise<DocumentText> => {
 	// pdf.js takes ownership of the bytes it is given, so hand it a copy.
 	const bytes = new Uint8Array(pdf);
@@ -33,11 +42,7 @@ export const extractPages = async (pdf: Buffer): Promise<DocumentText> => {
 
 		return { pages: text.map((pageText, index) => ({ page: index + 1, text: pageText })) };
 	} catch (error) {
-		if (error instanceof Error && UNREADABLE_PDF_ERRORS.has(error.name)) {
-			throw new UnreadablePdfError('The PDF could not be read.', { cause: error });
-		}
-
-		throw error;
+		return rethrowIfUnreadable(error);
 	} finally {
 		await document?.loadingTask.destroy();
 	}

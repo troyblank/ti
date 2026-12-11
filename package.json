@@ -17,10 +17,13 @@
 		"package": "mkdir -p dist && tar -czf dist/ti-deploy.tar.gz --exclude='*.test.ts' --exclude='src/testing' Dockerfile .dockerignore docker-compose.yml .env.example package.json yarn.lock src"
 	},
 	"dependencies": {
+		"@napi-rs/canvas": "1.2.1",
+		"@tesseract.js-data/eng": "1.0.0",
 		"cors": "2.8.6",
 		"dotenv": "18.0.5",
 		"express": "5.2.1",
 		"multer": "2.4.0",
+		"tesseract.js": "7.0.0",
 		"unpdf": "2.2.3"
 	},
 	"devDependencies": {

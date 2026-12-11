@@ -11,7 +11,11 @@ import request from 'supertest';
 import { createApp } from '../../app.ts';
 import { errorHandler } from '../../middleware/errors.ts';
 import { buildPdf } from '../../testing/buildPdf.ts';
+import { buildScannedPdf } from '../../testing/buildScannedPdf.ts';
 import { isEnoent } from '../../utils/isEnoent.ts';
+import { setRequestProject } from '../projects/requestProject.ts';
+import { UnreadablePdfError } from './extraction.ts';
+import type { RecognizePages } from './ocr.ts';
 import { createDocumentsRouter, displayFilename } from './index.ts';
 
 const PDF = buildPdf(['Free movement costs one action.']);
@@ -338,7 +342,7 @@ describe('POST /api/projects/:projectId/documents', () => {
 	});
 
 	it('Saves the text of each page, numbered from 1, beside the PDF.', async () => {
-		const rulebook = buildPdf(['Setup: place the board.', 'Combat: roll two dice.']);
+		const rulebook = buildPdf(['Setup: place the board in the middle of the table.', 'Combat: roll two dice and add your strength.']);
 
 		const response = await request(app).post(uploadUrl()).attach('file', rulebook, 'rules.pdf');
 
@@ -349,14 +353,14 @@ describe('POST /api/projects/:projectId/documents', () => {
 
 		expect(text).toEqual({
 			pages: [
-				{ page: 1, text: 'Setup: place the board.' },
-				{ page: 2, text: 'Combat: roll two dice.' },
+				{ page: 1, text: 'Setup: place the board in the middle of the table.' },
+				{ page: 2, text: 'Combat: roll two dice and add your strength.' },
 			],
 		});
 	});
 
 	it('Keeps a page that has no text so later page numbers still match the PDF.', async () => {
-		const scanned = buildPdf(['Cover text.', '', 'Index text.']);
+		const scanned = buildPdf(['The cover text of the rulebook.', '', 'The index text at the back.']);
 
 		const response = await request(app).post(uploadUrl()).attach('file', scanned, 'scanned.pdf');
 
@@ -366,9 +370,9 @@ describe('POST /api/projects/:projectId/documents', () => {
 		const text = JSON.parse(await fs.readFile(path.join(storedDirectory(response.body.id), 'text.json'), 'utf8'));
 
 		expect(text.pages).toEqual([
-			{ page: 1, text: 'Cover text.' },
+			{ page: 1, text: 'The cover text of the rulebook.' },
 			{ page: 2, text: '' },
-			{ page: 3, text: 'Index text.' },
+			{ page: 3, text: 'The index text at the back.' },
 		]);
 	});
 
@@ -663,6 +667,162 @@ describe('POST /api/projects/:projectId/documents', () => {
 		expect(response.status).toBe(404);
 		expect(response.body).toEqual({ error: 'Not Found' });
 		expect(await listDocuments(dataDir, path.join('projects', projectId, 'documents'))).toEqual([]);
+		expect(await listDocuments(dataDir, 'incoming')).toEqual([]);
+	});
+});
+
+describe('POST /api/projects/:projectId/documents with scanned pages', () => {
+	let dataDir: string;
+	let projectId: string;
+
+	const uploadUrl = () => `/api/projects/${projectId}/documents`;
+	const storedDirectory = (documentId: string) => path.join(dataDir, 'projects', projectId, 'documents', documentId);
+	const documentsFolder = () => path.join('projects', projectId, 'documents');
+	const readText = async (documentId: string) =>
+		JSON.parse(await fs.readFile(path.join(storedDirectory(documentId), 'text.json'), 'utf8'));
+
+	// The documents router with OCR swapped for a stand-in, so these tests do not wait on a real OCR run.
+	const appWithOcr = (recognize: RecognizePages) => {
+		const app = express();
+
+		app.use(
+			'/api/projects/:projectId/documents',
+			(request, response, next) => {
+				setRequestProject(response, { id: String(request.params.projectId), name: 'Frosthaven', createdAt: '2026-12-01T00:00:00.000Z' });
+				next();
+			},
+			createDocumentsRouter(configFor(dataDir), undefined, recognize),
+		);
+		app.use(errorHandler);
+
+		return app;
+	};
+
+	beforeEach(async () => {
+		dataDir = await fs.mkdtemp(path.join(tmpdir(), 'ti-documents-ocr-'));
+		projectId = randomUUID();
+	});
+
+	afterEach(async () => {
+		jest.restoreAllMocks();
+		await fs.rm(dataDir, { recursive: true, force: true });
+	});
+
+	it('Reads the words out of a scanned PDF and saves them as that page\'s text.', async () => {
+		const app = createApp(configFor(dataDir));
+		const created = await request(app).post('/api/projects').send({ name: 'Frosthaven' });
+
+		projectId = created.body.id;
+
+		const scanned = buildScannedPdf(['Free movement costs one action.', '']);
+
+		const response = await request(app).post(uploadUrl()).attach('file', scanned, 'scanned.pdf');
+
+		expect(response.status).toBe(201);
+		expect(response.body.pageCount).toBe(2);
+
+		const { pages } = await readText(response.body.id);
+
+		expect(pages).toHaveLength(2);
+		expect(pages[0].page).toBe(1);
+		expect(String(pages[0].text).toLowerCase()).toContain('free movement costs one action');
+		expect(pages[1]).toEqual({ page: 2, text: '' });
+		expect((await fs.readdir(storedDirectory(response.body.id))).sort()).toEqual(STORED_FILES);
+	});
+
+	it('Does not run OCR when every page already has text.', async () => {
+		const recognize = jest.fn<RecognizePages>(async () => new Map());
+
+		const response = await request(appWithOcr(recognize)).post(uploadUrl()).attach('file', PDF, 'rules.pdf');
+
+		expect(response.status).toBe(201);
+		expect(recognize).not.toHaveBeenCalled();
+		expect((await readText(response.body.id)).pages).toEqual([{ page: 1, text: 'Free movement costs one action.' }]);
+	});
+
+	it('Runs OCR only on the pages with no text and keeps the other pages as they were extracted.', async () => {
+		const recognize = jest.fn<RecognizePages>(async () => new Map([[2, 'Read from the scan.']]));
+		const mixed = buildPdf(['The cover text of the rulebook.', '', 'The index text at the back.']);
+
+		const response = await request(appWithOcr(recognize)).post(uploadUrl()).attach('file', mixed, 'mixed.pdf');
+
+		expect(response.status).toBe(201);
+		expect(recognize).toHaveBeenCalledTimes(1);
+		expect(recognize.mock.calls[0]?.[1]).toEqual([2]);
+		expect((await readText(response.body.id)).pages).toEqual([
+			{ page: 1, text: 'The cover text of the rulebook.' },
+			{ page: 2, text: 'Read from the scan.' },
+			{ page: 3, text: 'The index text at the back.' },
+		]);
+	});
+
+	it('Stops OCR and keeps nothing, quietly, when the client disconnects while it runs.', async () => {
+		const consoleError = jest.spyOn(console, 'error').mockImplementation(() => {});
+		let signalSeen: AbortSignal | undefined;
+		const recognize = jest.fn<RecognizePages>(
+			(_pdf, _pages, signal) =>
+				new Promise((_resolve, reject) => {
+					signalSeen = signal;
+					signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+				}),
+		);
+		const server = appWithOcr(recognize).listen(0, '127.0.0.1');
+		await once(server, 'listening');
+
+		try {
+			const boundary = 'ti-test-boundary';
+			const body = Buffer.concat([
+				Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="scan.pdf"\r\n\r\n`),
+				buildPdf(['']),
+				Buffer.from(`\r\n--${boundary}--\r\n`),
+			]);
+			const client = http.request({
+				host: '127.0.0.1',
+				port: (server.address() as AddressInfo).port,
+				method: 'POST',
+				path: uploadUrl(),
+				headers: { 'content-type': `multipart/form-data; boundary=${boundary}`, 'content-length': body.length },
+			});
+
+			client.on('error', () => {});
+			client.end(body);
+
+			await waitFor(async () => recognize.mock.calls.length === 1);
+			client.destroy();
+			await waitFor(async () => signalSeen?.aborted === true);
+			await waitFor(async () => (await listDocuments(dataDir, 'incoming')).length === 0);
+			await new Promise((resolve) => setTimeout(resolve, 50));
+		} finally {
+			server.closeAllConnections();
+			server.close();
+		}
+
+		expect(consoleError).not.toHaveBeenCalled();
+		expect(await listDocuments(dataDir, documentsFolder())).toEqual([]);
+	});
+
+	it('Responds with a generic JSON 500 when OCR fails, and does not keep the upload.', async () => {
+		const consoleError = jest.spyOn(console, 'error').mockImplementation(() => {});
+		const failure = new Error('worker crashed');
+		const recognize = jest.fn<RecognizePages>().mockRejectedValue(failure);
+
+		const response = await request(appWithOcr(recognize)).post(uploadUrl()).attach('file', buildPdf(['']), 'scanned.pdf');
+
+		expect(response.status).toBe(500);
+		expect(response.body).toEqual({ error: 'Internal Server Error' });
+		expect(consoleError).toHaveBeenCalledWith(failure);
+		expect(await listDocuments(dataDir, documentsFolder())).toEqual([]);
+		expect(await listDocuments(dataDir, 'incoming')).toEqual([]);
+	});
+
+	it('Responds with a JSON 422 when a page turns out to be unreadable during OCR, and does not keep the upload.', async () => {
+		const recognize = jest.fn<RecognizePages>().mockRejectedValue(new UnreadablePdfError('The PDF could not be read.'));
+
+		const response = await request(appWithOcr(recognize)).post(uploadUrl()).attach('file', buildPdf(['']), 'scanned.pdf');
+
+		expect(response.status).toBe(422);
+		expect(response.body).toEqual({ error: 'Unprocessable Entity' });
+		expect(await listDocuments(dataDir, documentsFolder())).toEqual([]);
 		expect(await listDocuments(dataDir, 'incoming')).toEqual([]);
 	});
 });
