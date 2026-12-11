@@ -1,9 +1,11 @@
+import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { isEnoent } from '../../utils/isEnoent.ts';
 import { isGeneratedId } from '../../utils/isGeneratedId.ts';
 import { isRecord } from '../../utils/isRecord.ts';
-import { projectDocumentsDirectory } from '../projects/storage.ts';
+import { removeDirectoryQuietly } from '../../utils/stagedFiles.ts';
+import { INCOMING_DIR, projectDocumentsDirectory } from '../projects/storage.ts';
 
 export const METADATA_NAME = 'metadata.json';
 
@@ -65,4 +67,34 @@ export const listDocuments = async (dataDir: string, projectId: string): Promise
 	return documents.sort(
 		(left, right) => left.uploadedAt.localeCompare(right.uploadedAt) || left.id.localeCompare(right.id),
 	);
+};
+
+// Removes a document and everything stored with it. Returns false when the project has no such document.
+// The folder is first moved into incoming/ in one step, so a crash part-way through never leaves a
+// document in the list with some of its files gone; startup clears whatever is left in incoming/.
+export const deleteDocument = async (dataDir: string, projectId: string, documentId: string): Promise<boolean> => {
+	// UUIDs are case-insensitive, so an uppercased id still names the stored, lowercase document.
+	const id = documentId.toLowerCase();
+
+	if (!isGeneratedId(id)) {
+		return false;
+	}
+
+	const trash = path.join(dataDir, INCOMING_DIR, randomUUID());
+
+	await fs.mkdir(path.dirname(trash), { recursive: true });
+
+	try {
+		await fs.rename(path.join(projectDocumentsDirectory(dataDir, projectId), id), trash);
+	} catch (error) {
+		if (isEnoent(error)) {
+			return false;
+		}
+
+		throw error;
+	}
+
+	await removeDirectoryQuietly(trash);
+
+	return true;
 };
